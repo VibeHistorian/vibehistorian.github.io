@@ -1,15 +1,17 @@
+import { TooltipDirective } from './shared/tooltip.directive';
 import { DOCUMENT } from '@angular/common';
-import { installPointerButtonFocus } from './shared/pointer-button-focus';
+import { installPointerActionFocus } from './shared/pointer-action-focus';
 import { afterNextRender, ChangeDetectionStrategy, Component, DestroyRef, ElementRef, effect, untracked, inject, signal, viewChild } from '@angular/core';
 import { Dialog, DialogModule } from '@angular/cdk/dialog';
 import { CdkMenuModule } from '@angular/cdk/menu';
-import { AudioExportService } from './core/audio/audio-export.service';
+import { AudioExportService, type AudioExportMode } from './core/audio/audio-export.service';
 import { AudioPlaybackService } from './core/audio/audio-playback.service';
 import { MidiOutputService } from './core/audio/midi-output.service';
 import { generateCompositionMidi } from './core/music/midi-export';
 import { downloadProjectFile } from './core/project/download-file';
 import { exportFilename } from './core/project/export-filename';
 import { UiPreferencesService } from './core/ui/ui-preferences.service';
+import { HostedContentService } from './core/ui/hosted-content.service';
 import { HistoryDialogComponent } from './features/history/history-dialog.component';
 import { ProjectService } from './core/project/project.service';
 import { SettingsDialogComponent } from './features/settings/settings-dialog.component';
@@ -17,20 +19,20 @@ import { TransportDockComponent } from './features/transport/transport-dock.comp
 import { WorkspaceCanvasComponent } from './features/workspace/workspace-canvas.component';
 import { WorkspaceUiService } from './core/ui/workspace-ui.service';
 import { translateJavaConfig } from './core/project/java-config-translator';
-import { isEditingText, usesSpaceKey } from './shared/keyboard-shortcuts';
+import { isEditingText, usesArrowKeys, usesSpaceKey } from './shared/keyboard-shortcuts';
 
 @Component({
   selector: 'vc-root',
-  imports: [DialogModule, CdkMenuModule, TransportDockComponent, WorkspaceCanvasComponent],
+  imports: [TooltipDirective, DialogModule, CdkMenuModule, TransportDockComponent, WorkspaceCanvasComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './app.component.html',
   styleUrl: './app.component.css',
-  host: { '(document:keydown)': 'historyKeydown($event)' },
+  host: { '(document:keydown)': 'globalKeydown($event)' },
 })
 export class AppComponent {
   constructor() {
     const destroyRef = inject(DestroyRef);
-    destroyRef.onDestroy(installPointerButtonFocus(inject(DOCUMENT)));
+    destroyRef.onDestroy(installPointerActionFocus(inject(DOCUMENT)));
     const host = inject<ElementRef<HTMLElement>>(ElementRef);
     afterNextRender(() => {
       const frame = host.nativeElement.querySelector<HTMLElement>('.app-frame')!;
@@ -43,6 +45,7 @@ export class AppComponent {
     });
   }
   readonly projectMessage = signal('');
+  readonly hosted = inject(HostedContentService);
   readonly audioExport = inject(AudioExportService);
   readonly playback = inject(AudioPlaybackService);
   readonly preferences = inject(UiPreferencesService);
@@ -69,23 +72,39 @@ export class AppComponent {
     });
   });
 
-  historyKeydown(event: KeyboardEvent): void {
-    if (this.preferences.matchesShortcut('playback', event) && !event.defaultPrevented && !event.isComposing
-      && !isEditingText(event) && (event.key !== ' ' || !usesSpaceKey(event))) {
+  globalKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing || isEditingText(event)) return;
+    if (this.preferences.matchesShortcut('playback', event) && (event.key !== ' ' || !usesSpaceKey(event))) {
       event.preventDefault();
       event.stopPropagation();
       if (!event.repeat) void this.playback.toggle(this.project());
       return;
     }
-    if (event.defaultPrevented || event.isComposing || isEditingText(event)) return;
     const redo = this.preferences.matchesShortcut('redo', event);
-    if (!redo && !this.preferences.matchesShortcut('undo', event)) return;
+    if (redo || this.preferences.matchesShortcut('undo', event)) {
+      // Phrase history owns the shortcut for the entire editing session, even when empty.
+      const workspace = this.workspace();
+      const history = workspace?.editing() ? workspace.editor() : this.projects;
+      if (redo) history?.redo();
+      else history?.undo();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    this.navigateWithArrow(event);
+  }
 
-    // Phrase history owns the shortcut for the entire editing session, even when empty.
+  private navigateWithArrow(event: KeyboardEvent): void {
+    const horizontal = event.key === 'ArrowLeft' || event.key === 'ArrowRight';
+    if (!horizontal && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || usesArrowKeys(event)
+      || this.dialogs.openDialogs.length || this.preferences.capturingShortcut()) return;
     const workspace = this.workspace();
-    const history = workspace?.editing() ? workspace.editor() : this.projects;
-    if (redo) history?.redo();
-    else history?.undo();
+    if (!workspace) return;
+
+    const direction = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1;
+    if (horizontal) workspace.seekAdjacentBoundary(direction);
+    else if (!workspace.editing()) this.workspaceUi.moveSettingsSelection(direction);
     event.preventDefault();
     event.stopPropagation();
   }
@@ -116,16 +135,18 @@ export class AppComponent {
     }
   }
 
-  async exportAudio(regionOnly = false): Promise<void> {
+  async exportAudio(mode: AudioExportMode, regionOnly: boolean): Promise<void> {
     if (this.audioExport.busy()) return;
     const region = regionOnly ? this.workspaceUi.sectionRange() ?? undefined : undefined;
     if (regionOnly && !region) return;
     const project = this.project();
     this.projectMessage.set('');
     try {
-      const blob = await this.audioExport.export(project, region);
-      downloadProjectFile(blob, exportFilename(project, this.preferences.exportNameFields()), 'opus');
-      this.projectMessage.set('Audio exported.');
+      const { blob, warnings } = await this.audioExport.export(project, region, mode);
+      const filename = exportFilename(project, this.preferences.exportNameFields());
+      if (mode === 'mix') downloadProjectFile(blob, filename, 'opus');
+      else downloadProjectFile(blob, `${filename}${regionOnly ? '-region' : ''}-${mode}`, 'zip');
+      this.projectMessage.set(['Audio exported.', ...warnings].join(' '));
     } catch (error) {
       this.projectMessage.set(error instanceof Error ? `Could not export audio: ${error.message}` : 'Could not export audio.');
     }

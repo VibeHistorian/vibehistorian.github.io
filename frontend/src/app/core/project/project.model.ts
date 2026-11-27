@@ -6,17 +6,21 @@ import type { TrackGenerationPolicies, InstrumentGenerationPolicy } from '../mus
 import type { ArrangementSection } from './arrangement.model';
 import type { CompositionTrack } from './track.model';
 
+export const PROJECT_SCHEMA_VERSION = 13;
+
 export interface CompositionProject {
   readonly drumSlots?: import('../music/drum-instruments').DrumSlots;
   readonly humanization?: { readonly timingBeats: number; readonly durationBeats: number };
   readonly midiPadding?: Readonly<Partial<Record<ArrangedPart, number>>>;
   readonly harmonySettings?: import('../music/harmony-voicing').HarmonySettings;
   readonly melodyGlobal?: MelodyGlobalSettings;
-  readonly schemaVersion: 12;
+  readonly schemaVersion: typeof PROJECT_SCHEMA_VERSION;
   readonly name: string;
-  readonly key: string;
   readonly scale: ScaleMode;
   readonly transposeSemitones?: number;
+  readonly masterVolumePercent?: number;
+  /** Built-in synth key or loaded SF2 filename. Defaults to TinySynth. */
+  readonly soundbankName?: string;
   readonly tempoBpm: number;
   readonly randomizeTempoOnCompose?: boolean;
   readonly randomizeHarmonyOnCompose?: boolean;
@@ -28,7 +32,7 @@ export interface CompositionProject {
   readonly randomizeTransposeOnCompose?: boolean;
   /** Decimal text preserves Java long seeds when JSON is exported or persisted. */
   readonly seed: string;
-  /** One-based diatonic chord degrees in the selected key and scale. */
+  /** One-based diatonic chord degrees in the selected scale from C. */
   readonly progression: readonly number[];
   /** Explicit Chordlet edits; null entries continue to follow the diatonic mode. */
   readonly progressionChords?: readonly (import('../music/harmony').ProgressionChord | null)[];

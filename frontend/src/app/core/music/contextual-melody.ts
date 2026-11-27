@@ -10,17 +10,53 @@ import { velocityBounds } from './part-settings';
 import { mixContextualSeed } from './contextual-harmony';
 import { convertScalePitch } from './scales';
 import { durationBlocks } from './durations';
+import { melodyGrid } from './melody-grid';
 
 const BEAT = 960;
 const mod = (n: number, d = 12) => (n % d + d) % d;
 type Purpose = 'STATEMENT' | 'CONTINUATION' | 'QUESTION' | 'ANSWER' | 'CLOSING';
 interface Phrase { start: number; end: number; motif: number; purpose: Purpose }
 interface Slot { start: number; duration: number; rest: boolean; phrase: Phrase; arrival: boolean; appoggiatura: boolean }
+interface RhythmStep { end: number; pauseRoll?: number; entryRest?: boolean }
 type Role = 'CHORD' | 'EXTENSION' | 'PASSING' | 'CHROMATIC' | 'APPOGGIATURA' | 'SUSPENSION';
 interface Planned { slot: Slot; pitch: number; role: Role }
 interface State { path: Planned[]; score: number; last: number; previous: number; first: number; phraseFirst: number;
   phraseStart: number; run: number; serial: number }
 interface Candidate extends State { planned: Planned }
+
+function pitchReuseMatches(slots: readonly Slot[]): ReadonlyMap<number, { previous: number; source: number; sourcePrevious: number }> {
+  const attacks = new Map<Phrase, number[]>();
+  slots.forEach((slot, index) => {
+    if (slot.rest) return;
+    const indices = attacks.get(slot.phrase);
+    if (indices) indices.push(index);
+    else attacks.set(slot.phrase, [index]);
+  });
+  const sources = new Map<number, number[]>();
+  const matches = new Map<number, { previous: number; source: number; sourcePrevious: number }>();
+  for (const [phrase, indices] of attacks) {
+    const source = sources.get(phrase.motif);
+    if (!source) {
+      sources.set(phrase.motif, indices);
+      continue;
+    }
+    const sourceStart = slots[source[0]].phrase.start;
+    let cursor = 0, previous: number | undefined, sourcePrevious: number | undefined;
+    for (const index of indices) {
+      const tick = slots[index].start - phrase.start + sourceStart;
+      // Match nearby attacks in order so a pickup or rest need not shift the entire motif.
+      while (cursor + 1 < source.length && slots[source[cursor + 1]].start <= tick) cursor++;
+      if (cursor + 1 < source.length && Math.abs(slots[source[cursor + 1]].start - tick) < Math.abs(slots[source[cursor]].start - tick)) cursor++;
+      if (cursor >= source.length || Math.abs(slots[source[cursor]].start - tick) > BEAT / 2) continue;
+      if (previous !== undefined && sourcePrevious !== undefined) {
+        matches.set(index, { previous, source: source[cursor], sourcePrevious });
+      }
+      previous = index;
+      sourcePrevious = source[cursor++];
+    }
+  }
+  return matches;
+}
 
 const MAX_CONTEXTUAL_RESULTS = 64;
 const contextualResults = new Map<string, ReturnType<typeof planContextualMelody>>();
@@ -49,7 +85,7 @@ export function generateContextualMelody(...args: Parameters<typeof planContextu
  */
 function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMode,
   degrees: readonly number[], settings: MelodySettings, offset: number, global: MelodyGlobalSettings,
-  custom?: readonly (ProgressionChord | null)[], harmony?: GenerationHarmony & { durations?: readonly number[] }): {
+  custom?: readonly (ProgressionChord | null)[], harmony?: GenerationHarmony): {
     notes: PhraseNote[]; pattern: Pick<PhraseNote, 'midi' | 'startBeat'>[]; skeleton: { midi: number; rhythm: number }[][];
   } {
   const options = resolveMelodyInputs(settings, global), tonic = getPitchClass(key)!;
@@ -73,9 +109,31 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
     phrases.push({ start, end, purpose, motif: motifs[index % motifs.length] });
   }
   const fill = partFillMask(degrees.length, settings), leap = Math.min(24, 2 + (settings.maxBlockChange ?? 7) + (settings.blockJump ?? 1));
-  const overlapping = (slot: Slot) => events.filter(event => event.start < slot.start + slot.duration && event.end > slot.start);
-  const makeRhythm = (variant: number): Slot[] => {
+  const syncopation = settings.syncopation ?? 0, rhythmicReuse = settings.rhythmicReuse ?? 0;
+  const requestedMotif = (settings.motifLength ?? 0) * options.beatsPerBar * BEAT;
+  const motifLength = requestedMotif < span ? requestedMotif : 0;
+  const variationLocation = (settings.variationLocation ?? 0) / 100;
+  const entryPlacement = settings.entryPlacement ?? 0, rhythmicGrouping = (settings.rhythmicGrouping ?? 0) / 100;
+  const pitchReuse = (settings.pitchReuse ?? 0) / 100;
+  const grid = melodyGrid(settings), hits = settings.hitsPerPattern ?? 8;
+  const tickSeed = (tick: number) => BigInt(grid ? Math.round(tick) : tick);
+  const overlapping = (slot: Slot) => grid ? [at(slot.start)]
+    : events.filter(event => event.start < slot.start + slot.duration && event.end > slot.start);
+  const makeRhythm = (variant: number, shapeRhythm: boolean): Slot[] => {
     const slots: Slot[] = [];
+    if (grid) {
+      for (const [chord, event] of events.entries()) {
+        let step = 0;
+        for (const value of grid) {
+          const start = event.start + step / hits * event.duration;
+          const phrase = phrases.find(phrase => start >= phrase.start && start < phrase.end)!;
+          slots.push({ start, duration: Math.abs(value) / hits * event.duration, rest: value < 0 || !fill[chord],
+            phrase, arrival: step === 0 || start === phrase.start, appoggiatura: false });
+          step += Math.abs(value);
+        }
+      }
+      return slots;
+    }
     if (settings.rhythm === 'durations') {
       for (let chord = 0; chord < events.length; chord++) {
         const event = events[chord];
@@ -99,14 +157,54 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
       }
       return slots;
     }
+    const references = new Map<number, RhythmStep[]>();
+    const cellLength = shapeRhythm && rhythmicReuse > 0 ? motifLength : 0;
     for (const phrase of phrases) {
-      const random = new JavaRandom(baseSeed ^ 0x72687974686dn ^ 0x9e3779b97f4a7c15n * BigInt(Math.abs(phrase.motif)) ^ BigInt(variant));
+      const word = Math.abs(phrase.motif);
+      const rhythmSeed = baseSeed ^ 0x72687974686dn ^ 0x9e3779b97f4a7c15n * BigInt(word) ^ BigInt(variant);
+      const random = new JavaRandom(rhythmSeed);
+      const reuseEnabled = shapeRhythm && rhythmicReuse > 0;
+      const reference = reuseEnabled ? references.get(word) : undefined;
+      const recorded: RhythmStep[] | undefined = reuseEnabled && !reference ? [] : undefined;
+      const reuseRandom = (reference || reuseEnabled && cellLength > 0)
+        ? new JavaRandom(mixContextualSeed(rhythmSeed ^ BigInt(phrase.start) ^ 0x7265757365n)) : undefined;
+      const phraseReuseEnd = phrase.end - BEAT;
+      const reuseEnd = cellLength || variationLocation < 0 ? phrase.end : phraseReuseEnd;
+      const variedTail = phrase.purpose === 'ANSWER' || phrase.purpose === 'CONTINUATION';
       const arrivals = [phrase.start];
       if (phrase.end - phrase.start > 2 * BEAT || phrase.purpose === 'CLOSING' && phrase.end - phrase.start > BEAT) arrivals.push(phrase.end - BEAT);
-      let index = 0;
-      for (let cursor = phrase.start; cursor < phrase.end; index++) {
+      let entry = phrase.start;
+      if (shapeRhythm && entryPlacement > 0) {
+        const entryRandom = new JavaRandom(mixContextualSeed(rhythmSeed ^ 0x656e747279n));
+        const draw = entryRandom.nextInt(100);
+        const event = at(entry);
+        if (draw < entryPlacement && fill[events.indexOf(event)]) {
+          const limit = Math.min(event.end, arrivals[1] ?? phrase.end, cellLength ? phrase.start + cellLength : Infinity);
+          const delay = draw + 65 < entryPlacement && entry + 1.5 * BEAT < limit ? 1.5 * BEAT : BEAT / 2;
+          if (entry + delay < limit) {
+            entry += delay;
+            arrivals[0] = entry;
+            slots.push({ start: phrase.start, duration: delay, rest: true, phrase, arrival: false, appoggiatura: false });
+            if (cellLength) recorded?.push({ end: delay, entryRest: true });
+          }
+        }
+      }
+      const grouping = shapeRhythm ? rhythmicGrouping : 0;
+      const bar = options.beatsPerBar * BEAT;
+      const groupStart = grouping > 0
+        ? new JavaRandom(mixContextualSeed(rhythmSeed ^ 0x67726f7570n)).nextInt(options.beatsPerBar * 2) * BEAT / 2 : 0;
+      let index = 0, referenceIndex = 0, previousCell = 0;
+      for (let cursor = entry; cursor < phrase.end; index++) {
         const event = at(cursor), arrival = arrivals.includes(cursor);
+        const relative = cursor - phrase.start;
+        const cellPosition = cellLength ? relative % cellLength : relative;
+        const cellOffset = relative - cellPosition;
+        if (cellOffset !== previousCell) {
+          referenceIndex = 0;
+          previousCell = cellOffset;
+        }
         let available = Math.min(phrase.end, ...arrivals.filter(t => t > cursor)) - cursor;
+        if (cellLength) available = Math.min(available, cellLength - cellPosition);
         if (cursor % BEAT !== 0) available = Math.min(available, BEAT - cursor % BEAT);
         const nextEvent = event.end < total ? at(event.end) : undefined;
         const change = nextEvent && (event.classes.size !== nextEvent.classes.size || [...event.classes].some(pc => !nextEvent.classes.has(pc)));
@@ -120,14 +218,50 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
           if (event.classes.has(mod(event.root + 4)) && event.classes.has(mod(event.root + 10)) && mod(nextEvent.root - event.root) === 5) preferred -= 0.25;
         }
         if (arrival) preferred += 0.45;
+        const groupPhase = grouping > 0 ? mod(cursor - phrase.start - groupStart, bar) : 0;
+        const inGroup = groupPhase < BEAT;
+        if (grouping > 0) preferred += grouping * (inGroup ? -1.65 : 0.4);
         const durations = [240,480,960,1920], weights = durations.map((duration,i) => duration > available ? 0 : Math.exp(-0.5 * ((i - 2 - preferred) / 0.9) ** 2));
+        if (grouping > 0 && !inGroup) {
+          // Keep some weight on longer slots while giving the next burst a chance to begin on the grid.
+          weights.forEach((weight, i) => { if (durations[i] > bar - groupPhase) weights[i] = weight * (1 - 0.7 * grouping); });
+        }
         const peak = Math.max(...weights);
         weights.forEach((weight,i) => { if (durations[i] <= available) weights[i] = weight + peak * 0.002; });
         let roll = random.nextDouble() * weights.reduce((sum,w) => sum+w,0);
         let duration = Math.min(240,available);
         for (let i = 0; i < weights.length; i++) if (weights[i] && (roll -= weights[i]) < 0) { duration = durations[i]; break; }
-        if (phrase.purpose === 'CLOSING' && phrase.end - cursor <= BEAT) duration = phrase.end - cursor;
-        const rest = index > 0 && cursor + duration < phrase.end && random.nextInt(100) < (settings.pauseChance ?? 0) + (phrase.purpose === 'QUESTION' ? 8 : 0);
+        let reused: RhythmStep | undefined;
+        let reuseChance = rhythmicReuse;
+        if (!cellLength && cursor >= phraseReuseEnd) reuseChance = 0;
+        else if (!cellLength && variedTail && cursor >= phraseReuseEnd - BEAT) reuseChance *= 0.65;
+        if (variationLocation !== 0) {
+          const bias = (2 * relative / (phrase.end - phrase.start) - 1) * Math.sign(variationLocation);
+          const target = bias < 0 ? rhythmicReuse - bias * (100 - rhythmicReuse) : reuseChance * (1 - 0.9 * bias);
+          reuseChance += Math.abs(variationLocation) * (target - reuseChance);
+        }
+        const source = reference ?? (cellOffset > 0 ? recorded : undefined);
+        if (source && reuseRandom && cursor < reuseEnd && reuseRandom.nextInt(100) < reuseChance) {
+          // Find the next reference boundary, even after a locally varied slot.
+          while (referenceIndex < source.length && source[referenceIndex].end <= cellPosition) referenceIndex++;
+          const step = source[referenceIndex], end = step && phrase.start + cellOffset + step.end;
+          if (end !== undefined && end <= cursor + available && end <= reuseEnd) {
+            duration = end - cursor;
+            reused = step;
+          }
+        }
+        if (phrase.purpose === 'CLOSING' && phrase.end - cursor <= BEAT) {
+          duration = cellLength ? Math.min(phrase.end - cursor, cellLength - cellPosition) : phrase.end - cursor;
+        }
+        const pauseRoll = index > 0 && cursor + duration < phrase.end ? random.nextInt(100) : undefined;
+        let pause = (settings.pauseChance ?? 0) + (phrase.purpose === 'QUESTION' ? 8 : 0);
+        if (grouping > 0 && pause < 100) {
+          pause += grouping * (inGroup ? -0.9 * pause : 0.9 * Math.min(pause, 100 - pause));
+        }
+        const rest = (!arrival && reused?.entryRest === true)
+          || (pauseRoll !== undefined && (reused?.pauseRoll ?? pauseRoll) < pause);
+        // A protected source attack can recur where a later cell would normally roll for Pause.
+        if (cellOffset === 0) recorded?.push({ end: relative + duration, pauseRoll: cellLength ? pauseRoll ?? Infinity : pauseRoll });
         const appoggiatura = !rest && phrase.purpose === 'CONTINUATION' && cursor % BEAT === 0 && random.nextInt(100) < 12;
         const chordIndex = events.indexOf(event);
         const muted = rest || !fill[chordIndex] || arrival && cursor + duration < total
@@ -137,6 +271,58 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
           slots.push({ ...slot, duration: duration / 2 }, { ...slot, start: cursor + duration / 2, duration: duration / 2, arrival: false, appoggiatura: false });
         } else slots.push(slot);
         cursor += duration;
+      }
+      if (recorded) references.set(word, recorded);
+    }
+    if (shapeRhythm && syncopation > 0) {
+      for (let index = 1; index < slots.length; index++) {
+        const slot = slots[index], previous = slots[index - 1];
+        if (slot.rest || slot.arrival || slot.appoggiatura || slot.start % BEAT !== 0 || previous.phrase !== slot.phrase
+          || previous.duration < BEAT / 2) continue;
+        const relative = slot.start - slot.phrase.start, word = Math.abs(slot.phrase.motif);
+        const random = new JavaRandom(mixContextualSeed(baseSeed ^ 0x73796e636f70n ^ BigInt(variant)
+          ^ BigInt(relative) * 0x9e3779b97f4a7c15n ^ BigInt(word) * 0xd1b54a32d192ed03n));
+        if (random.nextInt(100) >= syncopation) continue;
+        const event = at(slot.start);
+        // Move the shared boundary, keeping the attack count and surrounding rhythm.
+        const shift = previous.duration >= BEAT && slot.start - BEAT / 2 >= event.start && random.nextBoolean()
+          ? BEAT / 2 : BEAT / 4;
+        if (slot.start - shift < event.start || cellLength && shift > relative % cellLength) continue;
+        previous.duration -= shift;
+        slot.start -= shift;
+        slot.duration += shift;
+      }
+    } else if (shapeRhythm && syncopation < 0) {
+      for (let index = 1; index < slots.length; index++) {
+        const slot = slots[index], previous = slots[index - 1], subdivision = slot.start % BEAT;
+        if (slot.rest || slot.arrival || !subdivision || previous.phrase !== slot.phrase) continue;
+        const event = at(slot.start);
+        const earliest = previous.start + Math.min(BEAT / 4, previous.duration);
+        const latest = slot.start + slot.duration - Math.min(BEAT / 4, slot.duration);
+        const before = slot.start - subdivision, after = before + BEAT;
+        const next = slots[index + 1];
+        const beforeRest = previous.start === before && previous.rest && !previous.arrival;
+        const afterRest = next?.start === after && next.phrase === slot.phrase && next.rest && !next.arrival;
+        const cellPosition = cellLength ? (slot.start - slot.phrase.start) % cellLength : 0;
+        const canMoveBefore = before >= event.start && (!cellLength || subdivision <= cellPosition) && (before >= earliest || beforeRest);
+        const canMoveAfter = after < event.end && (!cellLength || BEAT - subdivision < cellLength - cellPosition) && (after <= latest || afterRest);
+        const target = canMoveBefore && (!canMoveAfter || subdivision < BEAT / 2) ? before
+          : canMoveAfter ? after : slot.start;
+        if (target === slot.start) continue;
+        const random = new JavaRandom(mixContextualSeed(baseSeed ^ 0x70756c7365n ^ BigInt(variant)
+          ^ BigInt(slot.start - slot.phrase.start) * 0x9e3779b97f4a7c15n ^ BigInt(Math.abs(slot.phrase.motif)) * 0xd1b54a32d192ed03n));
+        if (random.nextInt(100) >= -syncopation) continue;
+        // Use a vacant beat where possible. Otherwise move the shared boundary to the beat.
+        const vacantBeat = target === before && beforeRest ? previous : target === after && afterRest ? next : undefined;
+        if (vacantBeat) {
+          vacantBeat.rest = false;
+          slot.rest = true;
+          continue;
+        }
+        const shift = target - slot.start;
+        previous.duration += shift;
+        slot.start = target;
+        slot.duration -= shift;
       }
     }
     return slots;
@@ -153,8 +339,11 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
   };
   const pending = (role: Role) => !['CHORD', 'EXTENSION'].includes(role);
   let result: Planned[] | undefined;
-  for (let variant = 0; variant < 3 && !result; variant++) {
-    const rhythm = makeRhythm(variant === 2 ? 0 : variant);
+  const shapeRhythm = !grid && settings.rhythm !== 'durations' && (syncopation !== 0 || rhythmicReuse > 0 || entryPlacement > 0 || rhythmicGrouping > 0);
+  // Rhythm shaping is a preference. Retry the original rhythms if the pitch search cannot resolve one.
+  for (let attempt = 0; attempt < (grid ? 1 : shapeRhythm ? 6 : 3) && !result; attempt++) {
+    const variant = attempt % 3;
+    const rhythm = makeRhythm(variant === 2 ? 0 : variant, shapeRhythm && attempt < 3);
     const slots = variant === 2 ? rhythm.flatMap(slot => {
       const split: Slot[] = [];
       for (let cursor = slot.start; cursor < slot.start + slot.duration;) {
@@ -163,6 +352,7 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
       }
       return split;
     }) : rhythm;
+    const pitchMatches = pitchReuse > 0 ? pitchReuseMatches(slots) : undefined;
     const finalIndex = slots.reduce((last,slot,i) => slot.rest ? last : i, -1);
     const catalogue = new ContextualCatalogue(baseSeed, options.newBlocksChance);
     const soundsRemaining = Array<number>(slots.length);
@@ -179,9 +369,10 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
     let beam: State[] = [{ path: [], score: 0, last: -1, previous: -1, first: -1, phraseFirst: -1, phraseStart: -1, run: 0, serial: serial++ }];
     for (let index = 0; index < slots.length && beam.length; index++) {
       const slot = slots[index], event = at(slot.start), next: Candidate[] = [];
+      const pitchMatch = pitchMatches?.get(index);
       const accented = slot.start % BEAT === 0 && (slot.start / BEAT % options.beatsPerBar === 0
         || options.beatsPerBar % 2 === 0 && slot.start / BEAT % options.beatsPerBar === options.beatsPerBar / 2) || slot.duration >= BEAT;
-      const random = new JavaRandom(baseSeed ^ BigInt(slot.start) * 0x9e3779b97f4a7c15n), preferences = Array.from({ length: 128 }, () => random.nextDouble() * 0.25);
+      const random = new JavaRandom(baseSeed ^ tickSeed(slot.start) * 0x9e3779b97f4a7c15n), preferences = Array.from({ length: 128 }, () => random.nextDouble() * 0.25);
       // Harmony and contour are fixed for this slot, independent of the beam state.
       const overlaps = overlapping(slot);
       const stableRoles: (Role | undefined)[] = [];
@@ -205,6 +396,8 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
         }
         const origin = state.phraseStart === slot.phrase.start && state.phraseFirst >= 0 ? state.phraseFirst
           : center + (kind === 0 ? -width : kind === 1 ? width : kind === 2 ? -width / 2 : width / 2);
+        const reusedPitch = pitchMatch && state.path[pitchMatch.previous].pitch
+          + state.path[pitchMatch.source].pitch - state.path[pitchMatch.sourcePrevious].pitch;
         // Each candidate compares with the same earlier motif and catalogue prefix.
         let motifDirection: number | undefined;
         for (let i = state.path.length - 1; i > 0; i--) {
@@ -248,6 +441,7 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
           if (index === finalIndex && options.ending === 'LOOP' && state.first >= 0 && Math.abs(pitch - state.first) > leap) continue;
           let score = state.score + preferences[pitch] + slot.duration / BEAT * (pending(role) ? -(1 - options.tension / 100) : accented ? 2 : 0.5)
             - Math.abs(pitch - origin - arc) * 0.18;
+          if (reusedPitch !== undefined) score -= Math.min(12, Math.abs(pitch - reusedPitch)) * (1.8 * pitchReuse);
           if (state.last >= 0) {
             score -= Math.abs(movement) * 0.3;
             score += direction * Math.sign(movement) * Math.min(3,Math.abs(movement)) * (options.targetDirection === 'ANY' ? 0.35 : 0.6);
@@ -294,23 +488,55 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
     }
     result = beam[0]?.path;
   }
-  if (!result) throw new RangeError('No contextual melody satisfies the range, leap and ending constraints.');
+  if (!result) throw new RangeError(grid
+    ? 'No contextual melody fits this pattern with the current harmony, range, leap and ending settings.'
+    : 'No contextual melody satisfies the range, leap and ending constraints.');
   const [low,high] = velocityBounds(settings,[80,105]), pattern: Pick<PhraseNote, 'midi' | 'startBeat'>[] = [];
   const skeleton: { midi: number; rhythm: number }[][] = events.map(() => []);
-  const notes = result.flatMap((note,index) => {
+  const articulation = (settings.articulationContrast ?? 0) / 100, contrast = (settings.velocityContrast ?? 0) / 100;
+  const length = (settings.noteLengthMultiplier ?? 100), swing = (settings.swingPercent ?? 50) / 50 - 1;
+  const performedStart = (tick: number, event = at(tick)) => grid ? tick / BEAT
+    : Math.max(event.start / BEAT, Math.min((event.end - 1) / BEAT, tick / BEAT + (tick % BEAT === BEAT / 2 ? swing * 0.5 : 0)));
+  const notes = result.flatMap((note,index,path) => {
     const slot = note.slot, event = at(slot.start);
     pattern.push({ midi: note.pitch < 0 ? -1 : note.pitch + tonic + (settings.transpose ?? 0), startBeat: slot.start / BEAT });
     skeleton[events.indexOf(event)].push({ midi: note.pitch < 0 ? -1 : convertScalePitch(note.pitch,notesInScale,scaleNotes('major')), rhythm: slot.duration / BEAT });
     if (note.pitch < 0) return [];
-    const performance = new JavaRandom(baseSeed ^ BigInt(slot.start) * 0xd1b54a32d192ed03n);
+    const performance = new JavaRandom(baseSeed ^ tickSeed(slot.start) * 0xd1b54a32d192ed03n);
     let velocity = low + performance.nextInt(high - low + 1);
     if (slot.arrival && performance.nextInt(100) < (settings.accents ?? 100)) velocity = Math.min(high,velocity + Math.max(1,Math.trunc((high-low)/4)));
-    const rawStart = slot.start / BEAT, swing = (settings.swingPercent ?? 50) / 50 - 1;
-    // Bound swing and articulation to the validated harmonic event.
-    const startBeat = Math.max(event.start / BEAT, Math.min((event.end - 1) / BEAT, rawStart + (slot.start % BEAT === BEAT / 2 ? swing * 0.5 : 0)));
-    const duration = slot.duration / BEAT * 0.95 * (0.9 + performance.nextDouble() * 0.1) * (settings.noteLengthMultiplier ?? 100) / 100;
+    const startBeat = performedStart(slot.start, event), horizon = event.end / BEAT - startBeat;
+    const beats = slot.duration / BEAT;
+    const duration = (grid ? beats : beats * 0.95 * (0.9 + performance.nextDouble() * 0.1)) * length / 100;
+    let gate = Math.min(duration,horizon);
+    const subdivision = slot.start % BEAT;
+    const anticipation = subdivision !== 0 && subdivision + slot.duration > BEAT;
+    const ornament = pending(note.role);
+    if (contrast !== 0) {
+      const afterRest = path[index - 1]?.slot.rest;
+      const downbeat = slot.start % (options.beatsPerBar * BEAT) === 0;
+      const emphasis = slot.arrival ? 1 : anticipation ? 0.9 : downbeat ? 0.8 : afterRest ? 0.7
+        : subdivision === 0 ? 0.55 : ornament ? 0.1 : 0.25;
+      // Fade the seeded performance into the phrased dynamic profile within the user's velocity range.
+      const weight = contrast > 0 ? emphasis : 1 - emphasis;
+      velocity = Math.round(velocity + Math.abs(contrast) * (low + (high - low) * weight - velocity));
+    }
+    if (articulation !== 0) {
+      const landmark = slot.arrival || anticipation || slot.duration >= BEAT && !ornament;
+      const amount = landmark ? 0.45 : ornament ? -0.55 : -0.4;
+      const factor = 1 + amount * articulation;
+      if (factor > 1) {
+        let next = index + 1;
+        while (next < path.length && path[next].pitch < 0) next++;
+        const room = next < path.length ? performedStart(path[next].slot.start) - startBeat : horizon;
+        // Extend landmarks up to the next attack. Any overlap already requested by Note Length is preserved.
+        gate = Math.min(gate * factor, Math.max(gate,room), horizon);
+      } else {
+        gate *= factor;
+      }
+    }
     return [{ id: `melody-${index}`, midi: Math.max(0,Math.min(127,note.pitch + tonic + (settings.transpose ?? 0))), startBeat,
-      durationBeats: Math.max(1 / BEAT,Math.min(duration,event.end / BEAT - startBeat)), velocity }];
+      durationBeats: Math.max(1 / BEAT,gate), velocity }];
   });
   // The app's phrase contract uses four beats per chord; arrangement mapping then
   // restores each actual duration. Plan on actual beats, invert that mapping once here.
@@ -319,8 +545,11 @@ function planContextualMelody(seed: bigint | number, key: string, scale: ScaleMo
     const event = at(Math.max(0,beat * BEAT));
     return events.indexOf(event) * 4 + (beat * BEAT - event.start) / event.duration * 4;
   };
-  return { notes: notes.map(note => ({ ...note, startBeat: gridBeat(note.startBeat),
-    durationBeats: gridBeat(note.startBeat + note.durationBeats) - gridBeat(note.startBeat) })),
-    pattern: pattern.map(note => ({ ...note, startBeat: gridBeat(note.startBeat) })),
+  const onset = (beat: number) => grid ? Math.round(gridBeat(beat) * hits / 4) * 4 / hits : gridBeat(beat);
+  return { notes: notes.map(note => {
+    const startBeat = onset(note.startBeat);
+    return { ...note, startBeat, durationBeats: gridBeat(note.startBeat + note.durationBeats) - startBeat };
+  }),
+    pattern: pattern.map(note => ({ ...note, startBeat: onset(note.startBeat) })),
     skeleton: skeleton.map((notes,index) => notes.map(note => ({ ...note, rhythm: note.rhythm * 4 * BEAT / events[index].duration }))) };
 }

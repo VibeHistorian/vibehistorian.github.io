@@ -1,10 +1,13 @@
+import { CdkConnectedOverlay } from '@angular/cdk/overlay';
+import { TOOLTIP_POSITIONS, TooltipDirective } from '../../shared/tooltip.directive';
 import { trackColor } from '../../core/ui/track-color';
 import { ModifierKeysService } from '../../core/ui/modifier-keys.service';
 import type { ArrangementPhraseSource, ArrangementPhraseTarget, ArrangementPhraseCopy } from '../../core/project/arrangement-phrase-copy';
 import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
+import { VARIATION_DEFINITIONS } from '../../core/music/arrangement-variation-catalogue';
 import { sectionDurationBeats, sectionChordDurations } from '../../core/music/section-context';
 import type { SectionHarmonyDisplay } from '../../core/music/harmony-display';
-import { AfterViewInit, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, computed, effect, inject, input, output, signal, viewChild } from '@angular/core';
+import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, OnDestroy, computed, effect, inject, input, output, signal, viewChild } from '@angular/core';
 import { type ArrangedPart, ARRANGED_PARTS } from '../../core/music/part-role';
 import { type ArrangementSection, type SectionType, SECTION_TYPES } from '../../core/project/arrangement.model';
 import type { CompositionProject } from '../../core/project/project.model';
@@ -14,6 +17,7 @@ import { resolveProjectTimeline } from '../../core/music/project-timeline';
 import { hasManualPhrase } from '../../core/music/phrase-range-edit';
 import type { SettingsTarget } from '../../core/ui/workspace-ui.service';
 import type { PlaybackRange } from '../../core/audio/audio-playback.service';
+import { ContextMenuComponent, type ContextMenuItem } from '../../shared/context-menu.component';
 
 /** CSS brightness scales sRGB channels without changing source alpha. */
 export function arrangementBrightnessColor(color: string, factor: number): string {
@@ -36,12 +40,18 @@ interface PreviewNote {
   readonly trackIndex: number;
   readonly leftPercent: number;
   readonly widthPercent: number;
-  readonly topPercent: number;
+  readonly pitchPosition: number;
   readonly opacity: number;
   readonly overflow: boolean;
 }
 
+interface OverviewRoleCell {
+  readonly sectionId: string;
+  readonly role: ArrangedPart;
+}
+
 interface OverviewHitArea {
+  readonly roleCell?: OverviewRoleCell;
   readonly copySource?: ArrangementPhraseSource;
   readonly copyTarget?: ArrangementPhraseTarget;
   readonly key: string;
@@ -50,6 +60,7 @@ interface OverviewHitArea {
   readonly width: number;
   readonly height: number;
   readonly label: string;
+  readonly summary?: string;
   readonly activate: (event?: MouseEvent | KeyboardEvent) => void;
   readonly togglePresence?: () => void;
   readonly reroll?: () => void;
@@ -58,8 +69,12 @@ interface OverviewHitArea {
   readonly remove?: () => void;
 }
 
-const RULER_HEIGHT = 40;
-const MIN_ROW_HEIGHT = 52;
+const RULER_HEIGHT = 34;
+const RULER_METADATA_BASELINE = 28;
+const MIN_ROW_HEIGHT = 46;
+const PREVIEW_TOP_INSET = 2;
+const PREVIEW_BUTTON_GAP = 2;
+const PREVIEW_NOTE_HEIGHT = 2;
 const MAX_TRACK_BUTTON_ROWS = 2;
 const ROLE_COLORS: Readonly<Record<ArrangedPart, string>> = {
   melody: 'melody', bass: 'bass', chords: 'chords', arpeggio: 'arpeggio', drums: 'drum',
@@ -71,10 +86,11 @@ const ROLE_NAMES: Readonly<Record<ArrangedPart, string>> = {
 
 @Component({
   selector: 'vc-arrangement-overview',
+  imports: [ContextMenuComponent, CdkConnectedOverlay, TooltipDirective],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './arrangement-overview.component.html',
   styleUrl: './arrangement-overview.component.css',
-  host: { '(document:click)': 'closePickerOutside($event)', '(document:keydown.escape)': 'closeSectionPicker()' },
+  host: { '(document:click)': 'closePickerOutside($event)', '(document:keydown.escape)': 'closeSectionPicker(); closeHoverTooltip()' },
 })
 export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   readonly project = input.required<CompositionProject>();
@@ -96,7 +112,6 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   toggleSectionPicker(event: MouseEvent): void {
     event.stopPropagation();
     const keyboard = event.detail === 0;
-    if (!keyboard) (event.currentTarget as HTMLElement).blur();
     if (this.sectionPicker()) { this.closeSectionPicker(); return; }
     const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
     this.sectionPicker.set({ x: Math.max(8, Math.min(innerWidth - 278, bounds.right - 270)),
@@ -143,7 +158,21 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
     readonly ctrlKey?: boolean; readonly metaKey?: boolean; readonly shiftKey?: boolean; readonly altKey?: boolean }>();
   readonly selectionCleared = output<void>();
   readonly groupSelected = output<ArrangedPart>();
-  readonly cellSelected = output<{ readonly sectionId: string; readonly role: ArrangedPart }>();
+  readonly cellSelected = output<OverviewRoleCell>();
+  readonly rolePresetItems = input<Partial<Record<ArrangedPart, readonly ContextMenuItem[]>>>({});
+  private readonly changeDetector = inject(ChangeDetectorRef);
+  private readonly presetTarget = signal<OverviewRoleCell | null>(null);
+  readonly presetItems = computed(() => {
+    const target = this.presetTarget();
+    return target ? this.rolePresetItems()[target.role] ?? [] : [];
+  });
+  readonly rolePresetRequested = output<OverviewRoleCell & { readonly presetId: string }>();
+
+  chooseRolePreset(presetId: string): void {
+    const target = this.presetTarget();
+    if (target) this.rolePresetRequested.emit({ ...target, presetId });
+  }
+
   readonly trackSelected = output<{ readonly sectionId: string; readonly trackId: string }>();
   readonly partToggled = output<{ readonly sectionId: string; readonly trackId: string; readonly present: boolean }>();
   readonly groupPresenceToggled = output<{ readonly sectionId: string; readonly role: ArrangedPart }>();
@@ -182,12 +211,13 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
         const minPitch = Math.min(...notes.map((note) => note.midi));
         const maxPitch = Math.max(...notes.map((note) => note.midi));
         const pitchSpan = Math.max(12, maxPitch - minPitch);
+        const previewMaxPitch = (minPitch + maxPitch + pitchSpan) / 2;
         const sectionBeats = sectionDurationBeats(this.project(), section.section);
         previews.set(this.cellKey(section.section.id, group.role), notes.map((note) => ({
           trackIndex: note.trackIndex,
           leftPercent: (note.startBeat - section.startBeat) / sectionBeats * 100,
           widthPercent: Math.max(0.45, note.durationBeats / sectionBeats * 100),
-          topPercent: (maxPitch - note.midi) / pitchSpan * 78 + 8,
+          pitchPosition: (previewMaxPitch - note.midi) / pitchSpan,
           opacity: 0.48 + note.velocity / 127 * 0.48,
           overflow: note.startBeat < section.startBeat || note.startBeat + note.durationBeats > sectionEndBeat,
         })));
@@ -250,6 +280,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   private offsetY = 0;
   private hits: OverviewHitArea[] = [];
   private focusedKey: string | null = null;
+  private pointerFocused = false;
   private accent = '#32d7f4';
 
   private copyDrag: { source: ArrangementPhraseSource; project: CompositionProject; pointerId: number;
@@ -353,6 +384,14 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
     const buttonInset = 1;
     const buttonRightSpace = buttonSize === 16 ? buttonGap : 0;
     const buttonHorizontalSpace = buttonInset * 2 + buttonRightSpace;
+    const togglesPerRow = (width: number): number =>
+      Math.max(1, Math.floor((width - buttonHorizontalSpace + buttonGap + 1e-7) / buttonPitch));
+    const previewHeightForRows = (rows: number): number => {
+      const buttonStack = Math.max(1, rows) * buttonPitch - buttonGap + buttonInset;
+      return this.rowHeight - PREVIEW_TOP_INSET - PREVIEW_BUTTON_GAP - buttonStack;
+    };
+    const previewNoteY = (note: PreviewNote, rowY: number, height: number): number =>
+      rowY + PREVIEW_TOP_INSET + note.pitchPosition * (height - PREVIEW_NOTE_HEIGHT);
     const minimumCellWidth = trackCount > 0
       ? buttonPitch * Math.ceil(trackCount / MAX_TRACK_BUTTON_ROWS) - buttonGap + buttonHorizontalSpace : 0;
     const fullSectionBeats = sections.map(item => sectionDurationBeats(this.project(), item.section)).filter(beats => beats >= 4);
@@ -509,23 +548,24 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           context.strokeStyle = this.accent;
           context.strokeRect(x + 0.5, y + 0.5, width - 1, this.rowHeight - 1);
         }
-        hit({ copySource: { sectionId: item.section.id, role: group.role }, key: `cell:${item.section.id}:${group.role}`, x, y, width, height: this.rowHeight,
-          label: `Select ${group.name} settings in ${this.sectionLabel(item.section.type)}, bars ${this.measureLabel(item)}. ${customized ? 'Customized' : 'Inherited'}. Presence controls: Settings > Shortcuts.`,
-          activate: () => this.cellSelected.emit({ sectionId: item.section.id, role: group.role }),
+        const roleCell = { sectionId: item.section.id, role: group.role };
+        hit({ roleCell, copySource: roleCell, key: `cell:${item.section.id}:${group.role}`, x, y, width, height: this.rowHeight,
+          label: `Select ${group.name} settings in ${this.sectionLabel(item.section.type)}, bars ${this.measureLabel(item)}. ${customized ? 'Customized' : 'Inherited'}. Right-click for presets. Presence controls: Settings > Shortcuts.`,
+          activate: () => this.cellSelected.emit(roleCell),
           togglePresence: () => this.groupPresenceToggled.emit({ sectionId: item.section.id, role: group.role }),
           reroll: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, role: group.role, action: 'reroll' }),
           reset: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, role: group.role, action: 'reset' }) }, this.labelWidth, RULER_HEIGHT);
         const visibleTracks = this.overviewTracks(item.section, group);
-        const togglesPerRow = Math.max(1, Math.floor((width - buttonHorizontalSpace + buttonGap + 1e-7) / buttonPitch));
-        const toggleRows = Math.ceil(visibleTracks.length / togglesPerRow);
-        const previewHeight = Math.max(4, this.rowHeight - 10 - Math.max(1, toggleRows) * buttonPitch);
+        const perRow = togglesPerRow(width);
+        const toggleRows = Math.ceil(visibleTracks.length / perRow);
+        const previewHeight = previewHeightForRows(toggleRows);
         context.save();
-        context.beginPath(); context.rect(x, y + 5, width, previewHeight); context.clip();
+        context.beginPath(); context.rect(x, y + PREVIEW_TOP_INSET, width, previewHeight); context.clip();
         const durations = sectionChordDurations(this.project(), item.section);
         let slotBeat = 0;
         for (let bar = 1; bar < item.section.measures; bar++) {
           slotBeat += durations[(bar - 1) % durations.length];
-          fill(x + slotBeat * this.pixelsPerBeat, y + 5, 1, previewHeight, '--border-subtle');
+          fill(x + slotBeat * this.pixelsPerBeat, y + PREVIEW_TOP_INSET, 1, previewHeight, '--border-subtle');
         }
         for (const note of this.previewNotes(item.section.id, group.role)) {
           const noteX = x + note.leftPercent / 100 * width;
@@ -533,7 +573,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           if (noteX + noteWidth <= this.labelWidth || noteX >= this.width) continue;
           context.fillStyle = noteColors[note.trackIndex];
           context.globalAlpha = note.opacity;
-          context.fillRect(noteX, y + 5 + note.topPercent / 100 * previewHeight, noteWidth, 2);
+          context.fillRect(noteX, previewNoteY(note, y, previewHeight), noteWidth, PREVIEW_NOTE_HEIGHT);
         }
         context.globalAlpha = 1;
         context.restore();
@@ -544,8 +584,8 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           const noteColor = this.preferences.appearance().progressiveTrackColoring === false
             ? color(group.role === 'drums' ? '--role-drums' : `--role-${role}-strong`)
             : trackColor(group.role, trackNumber - 1, group.tracks.length, color);
-          const toggleRow = Math.floor(index / togglesPerRow);
-          const centerX = x + buttonInset + index % togglesPerRow * buttonPitch + buttonHalf;
+          const toggleRow = Math.floor(index / perRow);
+          const centerX = x + buttonInset + index % perRow * buttonPitch + buttonHalf;
           const centerY = y + this.rowHeight - (toggleRows - toggleRow - 1) * buttonPitch - buttonHalf - buttonInset;
           const present = this.trackPresent(item.section, track);
           const hovered = this.hoveredKey === `toggle:${item.section.id}:${track.id}`;
@@ -564,7 +604,8 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           }
           const trackCustomized = Object.keys(item.section.trackPartOverrides?.[track.id] ?? {}).length > 0
             || Object.keys(item.section.rolePartOverrides?.[group.role] ?? {}).length > 0;
-          const variation = item.section.variations?.choices.find(choice => choice.trackId === track.id);
+          const trackVariations = item.section.variations?.choices.filter(choice => choice.trackId === track.id) ?? [];
+          const [variation] = trackVariations;
           if (variation) text(variation.enabled ? '◆' : '◇', centerX - buttonHalf, centerY + buttonHalf, '--text-secondary', `8px ${monoFont}`);
           const manualNotes = item.section.trackPhrases?.[track.id] !== undefined
             || hasManualPhrase(track) && !item.section.generatedTrackIds?.includes(track.id);
@@ -578,10 +619,15 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           }
           const hitRadius = buttonPitch / 2;
           const buttonLeft = Math.max(x, centerX - hitRadius), buttonRight = Math.min(x + width, centerX + hitRadius);
+          const trackName = track.name ?? group.name + ' track ' + trackNumber;
+          const enabledVariationNames = trackVariations.filter(choice => choice.enabled)
+            .map(choice => VARIATION_DEFINITIONS[choice.kind].label);
           hit({ copySource: present ? { sectionId: item.section.id, trackId: track.id } : undefined,
             copyTarget: { sectionId: item.section.id, trackId: track.id }, key: `toggle:${item.section.id}:${track.id}`, x: buttonLeft, y: Math.max(y, centerY - hitRadius),
             width: buttonRight - buttonLeft, height: Math.min(y + this.rowHeight, centerY + hitRadius) - Math.max(y, centerY - hitRadius),
-            label: `Select ${track.name ?? group.name + ' track ' + trackNumber} in ${this.sectionLabel(item.section.type)}. ${present ? 'Present' : 'Absent'}. ${manualNotes ? 'Manual notes override part settings.' : trackCustomized ? 'Customized track part.' : ''} ${variation ? `Saved variation ${variation.enabled ? 'enabled' : 'disabled'}; inspect Variations in the selection inspector.` : ''} Presence controls: Settings > Shortcuts.`,
+            label: `Select ${trackName} in ${this.sectionLabel(item.section.type)}. ${present ? 'Present' : 'Absent'}. ${manualNotes ? 'Manual notes override part settings.' : trackCustomized ? 'Customized track part.' : ''} ${variation ? `Saved variation ${variation.enabled ? 'enabled' : 'disabled'}; inspect Variations in the selection inspector.` : ''} Presence controls: Settings > Shortcuts.`,
+            summary: [trackName, manualNotes ? 'Manual notes' : trackCustomized ? 'Customized settings' : '',
+              ...enabledVariationNames].filter(Boolean).join('\n'),
             activate: () => this.trackSelected.emit({ sectionId: item.section.id, trackId: track.id }),
             reroll: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, trackId: track.id, action: 'reroll' }),
             reset: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, trackId: track.id, action: 'reset' }),
@@ -595,20 +641,19 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
       const group = groups[row];
       const y = RULER_HEIGHT + row * this.rowHeight - this.offsetY;
       context.save();
-      context.beginPath(); context.rect(this.labelWidth, y + 5, this.width - this.labelWidth, Math.max(4, this.rowHeight - 10 - buttonPitch)); context.clip();
+      context.beginPath(); context.rect(this.labelWidth, y + PREVIEW_TOP_INSET, this.width - this.labelWidth, previewHeightForRows(1)); context.clip();
       context.fillStyle = brighten(color(group.role === 'drums' ? '--role-drums' : `--role-${ROLE_COLORS[group.role]}-strong`), noteBrightness);
       context.shadowColor = context.fillStyle;
       context.shadowBlur = 6;
       for (const item of sections) {
         const width = sectionDurationBeats(this.project(), item.section) * this.pixelsPerBeat;
         const tracks = this.overviewTracks(item.section, group);
-        const perRow = Math.max(1, Math.floor((width - buttonHorizontalSpace + buttonGap + 1e-7) / buttonPitch));
-        const previewHeight = Math.max(4, this.rowHeight - 10 - Math.max(1, Math.ceil(tracks.length / perRow)) * buttonPitch);
+        const previewHeight = previewHeightForRows(Math.ceil(tracks.length / togglesPerRow(width)));
         for (const note of this.previewNotes(item.section.id, group.role)) {
           if (!note.overflow) continue;
           context.globalAlpha = note.opacity;
           context.fillRect(this.beatX(item.startBeat) + note.leftPercent / 100 * width,
-            y + 5 + note.topPercent / 100 * previewHeight, Math.max(1, note.widthPercent / 100 * width), 2);
+            previewNoteY(note, y, previewHeight), Math.max(1, note.widthPercent / 100 * width), PREVIEW_NOTE_HEIGHT);
         }
       }
       context.restore();
@@ -643,7 +688,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
       const swingWidth = swingLabel ? context.measureText(swingLabel).width + 8 : 0;
       context.save(); context.beginPath();
       context.rect(x + 7, 0, Math.max(0, width - 14), RULER_HEIGHT / 2); context.clip();
-      text(heading, x + 7, 15, '--text-strong', headingFontStyle);
+      text(heading, x + 7, 14, '--text-strong', headingFontStyle);
       context.restore();
       if (compact) {
         const end = x + width - rangeWidth - 18 - swingWidth;
@@ -655,24 +700,32 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
           const chordWidth = context.measureText(chord.label).width;
           if (left + chordWidth + suffixWidth > end) {
             if (left + context.measureText('…' + suffix).width <= end) {
-              text('…' + suffix, left, 31, '--text-secondary');
+              text('…' + suffix, left, RULER_METADATA_BASELINE, '--text-secondary');
             }
             left = end;
             break;
           }
           context.fillStyle = `hsl(${chord.hue} ${color('--chordlet-foreground-tone')})`;
-          context.fillText(chord.label, left, 31);
+          context.fillText(chord.label, left, RULER_METADATA_BASELINE);
           left += chordWidth + 5;
         }
-        if (suffix && left + suffixWidth <= end) text(suffix, left - 3, 31, '--text-secondary');
+        if (suffix && left + suffixWidth <= end) text(suffix, left - 3, RULER_METADATA_BASELINE, '--text-secondary');
       }
-      if (swingLabel) text(swingLabel, x + width - rangeWidth - 7 - swingWidth, 31, '--accent-primary');
+      if (swingLabel) text(swingLabel, x + width - rangeWidth - 7 - swingWidth, RULER_METADATA_BASELINE, '--accent-primary');
       context.textAlign = 'right';
-      text(range, x + width - 7, 31, '--text-muted');
+      text(range, x + width - 7, RULER_METADATA_BASELINE, '--text-muted');
       context.textAlign = 'start';
       context.restore();
+      const chords = compact?.chords.map(chord => chord.label) ?? [];
       hit({ key: `heading:${item.section.id}`, x, y: 0, width, height: RULER_HEIGHT,
-        label: `${heading}, bars ${this.measureLabel(item)}${variationCount ? `, ${variationCount} saved variations; inspect Variations in the selection inspector` : ''}${compact ? ', chords ' + compact.chords.map(chord => chord.label).join(' ') + (compact.durationsDiffer ? ' *, section beat durations' : '') : ''}${swing === undefined ? '' : `, section swing ${swing}% overrides part swing (except bass)`}`,
+        label: `${heading}, bars ${this.measureLabel(item)}${variationCount ? `, ${variationCount} saved variations; inspect Variations in the selection inspector` : ''}${compact ? ', chords ' + chords.join(' ') + (compact.durationsDiffer ? ' *, section beat durations' : '') : ''}${swing === undefined ? '' : `, section swing ${swing}% overrides part swing (except bass)`}`,
+        summary: [
+          `${this.sectionLabel(item.section.type)} · Bars ${this.measureLabel(item)}`,
+          chords.length ? `Chords: ${chords.slice(0, 6).join(' ')}${chords.length > 6 ? ' …' : ''}` : '',
+          compact?.durationsDiffer ? 'Section beat durations' : '',
+          swing === undefined ? '' : `Section swing ${swing}% · Except bass`,
+          variationCount ? `${variationCount} saved variation${variationCount === 1 ? '' : 's'}` : '',
+        ].filter(Boolean).join('\n'),
         activate: (event) => this.selectSection(item.section.id, event),
         reroll: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, action: 'reroll' }),
         reset: () => this.tracksChangeRequested.emit({ sectionId: item.section.id, action: 'reset' }),
@@ -760,6 +813,27 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
 
   private hoveredKey: string | null = null;
   private hoverPointer: PointerEvent | null = null;
+  readonly tooltipPositions = TOOLTIP_POSITIONS;
+  readonly hoverTooltip = signal<{ text: string; origin: { x: number; y: number; width?: number; height: number } } | null>(null, {
+    equal: (a, b) => a?.text === b?.text && a?.origin.x === b?.origin.x && a?.origin.y === b?.origin.y
+      && a?.origin.width === b?.origin.width && a?.origin.height === b?.origin.height,
+  });
+
+  private showHoverTooltip(text: string, event: PointerEvent, area?: OverviewHitArea): void {
+    if (!area) {
+      this.hoverTooltip.set({ text, origin: { x: event.clientX, y: event.clientY - 6, height: 22 } });
+      return;
+    }
+    const bounds = this.scoreCanvas().nativeElement.getBoundingClientRect();
+    const scaleX = bounds.width / this.width, scaleY = bounds.height / this.height;
+    this.hoverTooltip.set({ text, origin: { x: bounds.left + area.x * scaleX, y: bounds.top + area.y * scaleY,
+      width: area.width * scaleX, height: area.height * scaleY } });
+  }
+
+  closeHoverTooltip(): void {
+    this.hoverPointer = null;
+    this.hoverTooltip.set(null);
+  }
 
   private hitAt(event: MouseEvent): OverviewHitArea | undefined {
     const bounds = this.scoreCanvas().nativeElement.getBoundingClientRect();
@@ -773,6 +847,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   }
 
   onCanvasClick(event: MouseEvent): void {
+    if (event.detail > 0) this.pointerFocused = true;
     if (this.suppressCopyClick) { this.suppressCopyClick = false; return; }
     if (event.button && event.button !== 0) return;
     const area = this.hitAt(event);
@@ -786,6 +861,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   }
 
   onCanvasPointerdown(event: PointerEvent): void {
+    this.closeHoverTooltip();
     this.suppressCopyClick = false;
     if (event.button === 1) event.preventDefault();
     const source = this.hitAt(event)?.copySource;
@@ -796,26 +872,26 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
     event.preventDefault();
     // A redraw replays this pointer for hit testing. Discard the pre-drag hover,
     // whose released buttons would otherwise cancel the captured drag.
-    this.hoverPointer = null;
     this.copyDrag = { source, project: this.project(), pointerId: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
     this.scoreCanvas().nativeElement.setPointerCapture(event.pointerId);
   }
 
-  private runShortcut(area: OverviewHitArea, event: KeyboardEvent | MouseEvent): boolean {
+  private shortcutAction(area: OverviewHitArea, event: KeyboardEvent | MouseEvent): (() => void) | undefined {
     const actions = [
       ['reroll', area.reroll], ['reset', area.reset], ['duplicateSection', area.duplicate],
       ['removeSection', area.remove], ['presence', area.togglePresence],
     ] as const;
-    for (const [id, action] of actions) {
-      if (action && this.preferences.matchesShortcut(id, event)) {
-        event.preventDefault();
-        event.stopPropagation?.();
-        action();
-        this.scheduleDraw();
-        return true;
-      }
-    }
-    return false;
+    return actions.find(([id, action]) => action && this.preferences.matchesShortcut(id, event))?.[1];
+  }
+
+  private runShortcut(area: OverviewHitArea, event: KeyboardEvent | MouseEvent): boolean {
+    const action = this.shortcutAction(area, event);
+    if (!action) return false;
+    event.preventDefault();
+    event.stopPropagation?.();
+    action();
+    this.scheduleDraw();
+    return true;
   }
 
   onCanvasAuxclick(event: MouseEvent): void {
@@ -824,11 +900,23 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
   }
 
   onCanvasContextmenu(event: MouseEvent): void {
-    // Actions run on auxclick, once per gesture.
-    if (this.hitAt(event)) event.preventDefault();
+    this.closeHoverTooltip();
+    const area = this.hitAt(event);
+    if (area?.roleCell && this.rolePresetItems()[area.roleCell.role]?.length
+      && event.button === 2 && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey
+      && !this.shortcutAction(area, event)) {
+      this.presetTarget.set(area.roleCell);
+      // Give the trigger the new role's items before the event bubbles up and opens the menu.
+      this.changeDetector.detectChanges();
+      return;
+    }
+    // Shortcut actions run on auxclick, once per gesture.
+    if (area) event.preventDefault();
+    event.stopPropagation();
   }
 
   onPointerMove(event: PointerEvent): void {
+    if (event.pointerType === 'touch') return;
     this.hoverPointer = event;
     const drag = this.copyDrag;
     if (drag && drag.pointerId === event.pointerId) {
@@ -840,18 +928,20 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
       if (drag.key !== key) { drag.key = key; this.scheduleDraw(); }
       const canvas = this.scoreCanvas().nativeElement;
       canvas.style.cursor = valid ? 'copy' : 'no-drop';
-      canvas.title = valid ? 'Copy notes here' : 'Drop onto a section track button';
+      this.showHoverTooltip(valid ? 'Copy notes here' : 'Drop onto a section track button', event, valid ? area : undefined);
       return;
     }
     const area = this.hitAt(event);
     const key = area?.key ?? null;
     if (this.hoveredKey !== key) {
       this.hoveredKey = key;
+      this.scoreCanvas().nativeElement.setAttribute('data-hover-target', key ?? '');
       this.scheduleDraw();
     }
     const canvas = this.scoreCanvas().nativeElement;
     canvas.style.cursor = area ? 'pointer' : 'default';
-    canvas.title = area ? area.label + ' Interactions: Settings > Shortcuts.' : '';
+    if (area && !area.roleCell) this.showHoverTooltip(area.summary ?? area.label, event, area);
+    else this.hoverTooltip.set(null);
   }
 
   onCanvasPointerup(event: PointerEvent): void {
@@ -866,24 +956,25 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
     const drag = this.copyDrag;
     if (!drag) return;
     this.copyDrag = null;
-    this.hoverPointer = null;
+    this.closeHoverTooltip();
     this.suppressCopyClick = true;
     const canvas = this.scoreCanvas().nativeElement;
     if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
     canvas.style.cursor = 'default';
-    canvas.title = '';
     canvas.setAttribute('data-copy-target', '');
     this.scheduleDraw();
   }
 
   onPointerLeave(): void {
-    this.hoverPointer = null;
+    this.closeHoverTooltip();
     this.hoveredKey = null;
     const canvas = this.scoreCanvas().nativeElement;
     canvas.style.cursor = 'default';
-    canvas.title = '';
+    canvas.setAttribute('data-hover-target', '');
     this.scheduleDraw();
   }
+
+  onCanvasBlur(): void { this.pointerFocused = false; }
 
   onCanvasKeydown(event: KeyboardEvent): void {
     if (event.key === 'Escape' && this.copyDrag) { event.preventDefault(); event.stopPropagation(); this.cancelCopyDrag(); return; }
@@ -898,7 +989,7 @@ export class ArrangementOverviewComponent implements AfterViewInit, OnDestroy {
     if (event.key === 'Enter') {
       event.preventDefault();
       this.hits[Math.max(0, index)].activate(event);
-    } else if (event.key.startsWith('Arrow')) {
+    } else if (!this.pointerFocused && event.key.startsWith('Arrow')) {
       event.preventDefault();
       const offset = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1;
       this.focusedKey = this.hits[(index + offset + this.hits.length) % this.hits.length].key;

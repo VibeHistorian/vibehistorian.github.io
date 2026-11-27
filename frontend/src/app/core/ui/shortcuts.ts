@@ -12,13 +12,17 @@ const mouse = (button: number, ctrl = false, shift = false, alt = false) => bind
 const wheel = (ctrl = false, shift = false, alt = false) => binding('wheel', 'scroll', ctrl, shift, alt);
 const modifier = (ctrl = false, shift = false, alt = false) => binding('modifier', 'held', ctrl, shift, alt);
 export const SHORTCUTS = [
+  { id: 'togglePhraseRecording', group: 'Recording', label: 'Start / stop phrase recording', description: 'Arm or start recording; press again to stop.', defaults: [key('`')] },
+  { id: 'cancelPhraseRecording', group: 'Recording', label: 'Cancel last phrase recording', description: 'Stop and remove the last recorded batch of notes.', defaults: [key('`', false, true)] },
+  { id: 'recordRhythm', group: 'Recording', label: 'Tap recording rhythm', description: 'Tap or hold while recording durations or hit patterns.', defaults: [key('`')] },
   { id: 'extendSections', group: 'Section selection', label: 'Extend / trim sections', description: 'Hold while selecting a section. Extends a contiguous selection or trims it at the chosen section.', defaults: [modifier(true)] },
   { id: 'rangeSections', group: 'Section selection', label: 'Select section range', description: 'Hold while selecting a section to select from the selection anchor.', defaults: [modifier(false, true)] },
   { id: 'freeGrid', group: 'Editing modifiers', label: 'Bypass time grid', description: 'Hold while moving, resizing or splitting notes to bypass time snapping.', defaults: [modifier(false, true)] },
   { id: 'retainPitch', group: 'Editing modifiers', label: 'Retain pitch while moving', description: 'Hold while moving notes to retain their pitch.', defaults: [modifier(false, true)] },
+  { id: 'scaleNoteVelocity', group: 'Editing modifiers', label: 'Scale selected velocities', description: 'Hold when starting a drag on the first or last selected note’s velocity bar. The change tapers to zero at the opposite note.', defaults: [modifier(false, true)] },
   { id: 'addNote', group: 'Placement', label: 'Place note on grid', description: 'Place a note with time snapping. Hold to preview placement.', defaults: [mouse(0, true)] },
   { id: 'addNoteFree', group: 'Placement', label: 'Place note off grid', description: 'Place a note without time snapping. Hold to preview placement.', defaults: [mouse(0, false, true)] },
-  { id: 'controlWheel', group: 'Controls', label: 'Adjust value', description: 'Scroll over a knob or dropdown to change its value.', defaults: [wheel()] },
+  { id: 'controlWheel', group: 'Controls', label: 'Adjust value', description: 'Scroll over a knob, dropdown, or sequence step to change its value.', defaults: [wheel()] },
   { id: 'controlFineWheel', group: 'Controls', label: 'Fine adjustment', description: 'Scroll over a knob to change its value in smaller steps.', defaults: [wheel(false, true)] },
   { id: 'controlReset', group: 'Controls', label: 'Reset value', description: 'On a knob or dropdown, restore the default value.', defaults: [mouse(2)] },
   { id: 'controlFreeze', group: 'Controls', label: 'Toggle parameter lock', description: 'On a global track control, toggle its reroll/Compose lock. Combined members can be targeted individually.', defaults: [mouse(2, false, true)] },
@@ -41,6 +45,8 @@ export const SHORTCUTS = [
   { id: 'panTime', group: 'Score', label: 'Scroll horizontally', description: 'Scroll over the score to move along the timeline.', defaults: [wheel(false, true)] },
   { id: 'panPitch', group: 'Score', label: 'Scroll vertically', description: 'Scroll over the score to move through pitch lanes.', defaults: [wheel()] },
   { id: 'selectAllNotes', group: 'Phrase editor', label: 'Select all notes', description: 'Select all notes in the current draft.', defaults: [key('a', true)] },
+  { id: 'copyNotes', group: 'Phrase editor', label: 'Copy notes', description: 'Copy the selected notes to the phrase editor clipboard.', defaults: [key('c', true)] },
+  { id: 'pasteNotes', group: 'Phrase editor', label: 'Paste notes', description: 'Paste copied notes at the playhead.', defaults: [key('v', true)] },
   { id: 'transposeNotes', group: 'Phrase editor', label: 'Open transpose', description: 'Open transpose controls for selected notes.', defaults: [key('t', false, true)] },
   { id: 'deleteNotes', group: 'Phrase editor', label: 'Delete selected notes', description: 'Remove the current note selection.', defaults: [key('delete'), key('backspace')] },
   { id: 'seek', group: 'Selection and navigation', label: 'Set playback position', description: 'Click empty grid space to seek.', defaults: [mouse(0)] },
@@ -53,20 +59,21 @@ export const SHORTCUTS = [
   { id: 'dragVelocity', group: 'Drag actions', label: 'Drag note velocity', description: 'Drag notes to change velocity.', defaults: [mouse(0, false, false, true)] },
   { id: 'applyPhrase', group: 'Selection and navigation', label: 'Finish phrase editing', description: 'Click empty space to apply edits and exit, or exit an unchanged draft.', defaults: [mouse(1)] },
   { id: 'dragDuration', group: 'Drag actions', label: 'Drag note length', description: 'Drag notes to change their length.', defaults: [mouse(0, false, true, true)] },
+  { id: 'scaleNoteSelection', group: 'Drag actions', label: 'Scale selection in time', description: 'Drag the start or end of a multi-note selection to scale its timing. Release Shift to snap to the grid and nearby notes.', defaults: [mouse(0, true, true)] },
   { id: 'dragPitch', group: 'Drag actions', label: 'Drag pitch', description: 'Drag notes to change pitch.', defaults: [mouse(0, true, true)] },
   { id: 'trimStart', group: 'Drag actions', label: 'Drag note start', description: 'Hold while left-dragging anywhere on a note to trim its start.', defaults: [mouse(0, true, false, true)] },
   { id: 'duplicateNotes', group: 'Drag actions', label: 'Duplicate notes', description: 'Drag notes to duplicate them. During the drag, hold Ctrl/Cmd to retain pitch; hold the time-grid bypass modifier for free timing.', defaults: [mouse(0, true)] },
 ] as const;
 /** Visible settings pages. Global and section-selection bindings remain available internally. */
 export const SHORTCUT_PAGES = [
-  { id: 'shortcuts-general', label: 'General', groups: ['Controls', 'Control modifiers'] },
+  { id: 'shortcuts-general', label: 'General', groups: ['Controls', 'Control modifiers', 'Recording'] },
   { id: 'shortcuts-arrangement', label: 'Arrangement', groups: ['Arrangement', 'Section headers'] },
   { id: 'shortcuts-score', label: 'Score', groups: ['Score'] },
   { id: 'shortcuts-phrase-editor', label: 'Phrase editor', groups: ['Drag actions', 'Drawing', 'Destructive actions', 'Placement', 'Selection and navigation', 'Editing modifiers', 'Phrase editor'] },
 ] as const;
 /** These actions customize modifiers while retaining their standard mouse button. */
 export const FIXED_MOUSE_BUTTONS = {
-  dragVelocity: 0, dragDuration: 0, dragPitch: 0, trimStart: 0, duplicateNotes: 0,
+  dragVelocity: 0, dragDuration: 0, scaleNoteSelection: 0, dragPitch: 0, trimStart: 0, duplicateNotes: 0,
   shapePitch: 1, shapeVelocity: 1, deleteNote: 2, splitNote: 2, addNote: 0, addNoteFree: 0,
 } as const;
 export function fixedMouseButton(id: ShortcutId): number | undefined {
@@ -80,15 +87,17 @@ export type ShortcutId = typeof SHORTCUTS[number]['id'];
  */
 export interface ShortcutContext {
   readonly surface?: readonly ('knob' | 'dropdown' | 'overview' | 'score')[];
-  readonly mode?: readonly ('arrangement' | 'phrase-editor')[];
+  readonly mode?: readonly ('arrangement' | 'phrase-editor' | 'rhythm-editor')[];
   readonly scope?: readonly ('global' | 'section')[];
   readonly target?: readonly ('section-header' | 'role-cell' | 'track-cell' | 'empty-grid' | 'note-body' | 'note-start' | 'note-end' | 'velocity-bar')[];
   readonly selection?: readonly ('selected' | 'unselected')[];
+  /** An exact selection-edge gesture can take precedence over a note drag with the same binding. */
+  readonly dragPriority?: readonly ('selection-edge' | 'fallback')[];
   /** Only constrain phase when the shared handler actually distinguishes it.
    * Actions claiming a pointer on press overlap both click and drag. */
   readonly phase?: readonly ('click' | 'drag')[];
   /** Held modifiers compose across effects, but compete within the same effect. */
-  readonly effect?: readonly ('section-selection' | 'time-snap' | 'pitch-retention' | 'precision')[];
+  readonly effect?: readonly ('section-selection' | 'time-snap' | 'pitch-retention' | 'velocity-scale' | 'precision')[];
 }
 const parameterContext: ShortcutContext = { surface: ['knob', 'dropdown'] };
 const overviewContext: ShortcutContext = { surface: ['overview'] };
@@ -106,6 +115,7 @@ export const SHORTCUT_CONTEXTS = {
   rangeSections: [{ ...overviewContext, target: ['section-header'], effect: ['section-selection'] }],
   freeGrid: [{ ...phraseContext, effect: ['time-snap'] }],
   retainPitch: [{ ...phraseNotes, effect: ['pitch-retention'] }],
+  scaleNoteVelocity: [{ ...phraseContext, target: ['velocity-bar'], selection: ['selected'], effect: ['velocity-scale'] }],
   addNote: [emptyPhrase],
   addNoteFree: [emptyPhrase],
   controlWheel: [parameterContext],
@@ -125,6 +135,8 @@ export const SHORTCUT_CONTEXTS = {
   zoomTime: [scoreContext], editScoreNote: [overviewNotes], selectScoreNoteTrack: [overviewNotes],
   zoomPitch: [scoreContext], panTime: [scoreContext], panPitch: [scoreContext],
   selectAllNotes: [{ mode: ['phrase-editor'] }],
+  copyNotes: [{ mode: ['phrase-editor'] }],
+  pasteNotes: [{ mode: ['phrase-editor'] }],
   transposeNotes: [{ mode: ['phrase-editor'] }],
   deleteNotes: [{ mode: ['phrase-editor'] }],
   seek: [emptyPhrase],
@@ -137,8 +149,13 @@ export const SHORTCUT_CONTEXTS = {
   shapeVelocity: [phraseContext],
   dragVelocity: [{ ...phraseNotes, target: [...noteTargets, 'velocity-bar'] }],
   applyPhrase: [emptyPhrase],
-  dragDuration: [phraseNotes], dragPitch: [phraseNotes],
+  dragDuration: [phraseNotes],
+  scaleNoteSelection: [{ ...phraseContext, target: ['note-start', 'note-end'], selection: ['selected'], dragPriority: ['selection-edge'] }],
+  dragPitch: [{ ...phraseNotes, dragPriority: ['fallback'] }],
   trimStart: [phraseNotes],
+  togglePhraseRecording: [phraseContext],
+  cancelPhraseRecording: [phraseContext],
+  recordRhythm: [{ mode: ['rhythm-editor'] }],
 } as const satisfies Record<ShortcutId, readonly [ShortcutContext, ...ShortcutContext[]]>;
 
 /** Product contexts intersect unless at least one constrained axis is disjoint.
@@ -165,7 +182,7 @@ export function shortcutFromEvent(event: KeyboardEvent | MouseEvent | WheelEvent
   const modifiers = { ctrl: !!(event.ctrlKey || event.metaKey), shift: !!event.shiftKey, alt: !!event.altKey };
   if ('key' in event) {
     if (['Control', 'Shift', 'Alt', 'Meta', 'AltGraph'].includes(event.key) || event.isComposing) return null;
-    return { kind: 'key', input: event.key.toLowerCase(), ...modifiers };
+    return { kind: 'key', input: event.code === 'Backquote' ? '`' : event.key.toLowerCase(), ...modifiers };
   }
   if ('deltaY' in event) return event.deltaY || event.deltaX ? { kind: 'wheel', input: 'scroll', ...modifiers } : null;
   return { kind: 'mouse', input: String(event.button), ...modifiers };

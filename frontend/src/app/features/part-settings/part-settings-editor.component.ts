@@ -1,3 +1,4 @@
+import { TooltipDirective } from '../../shared/tooltip.directive';
 import { trackPhraseSource } from '../../core/music/phrase';
 import { MenuSelectComponent, type SelectMenuGroup } from '../../shared/menu-select.component';
 import { ParameterShortcutDirective } from './parameter-shortcut.directive';
@@ -5,19 +6,22 @@ import { inspectArrangementVariation } from '../../core/music/arrangement-variat
 import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
 import { NgTemplateOutlet } from '@angular/common';
 import { combinedControlKeys } from '../../core/ui/ui-preferences';
+import { DEFAULT_MELODY_GLOBAL } from '../../core/music/melody-global-settings';
 import { Dialog, DialogModule } from '@angular/cdk/dialog';
+import { CdkConnectedOverlay, type ConnectedPosition } from '@angular/cdk/overlay';
 import { PatternSequencerComponent } from './pattern-sequencer.component';
 import { DurationsDialogComponent } from './durations-dialog.component';
-import { ArpeggioPatternDialogComponent } from './arpeggio-pattern-dialog.component';
-import { arpeggioPreviews } from '../../core/music/arpeggio-preview';
+import { NumericSequenceDialogComponent } from '../../shared/numeric-sequence-dialog.component';
+import { NumericSequencePreviewComponent } from './numeric-sequence-preview.component';
+import { partSequenceDialogData, partSequencePatch, partSequenceRange, partSequenceRows, type PartSequenceKey } from './part-sequence-editor';
 import { durationPreview } from '../../core/music/durations';
 import { validateDurationDraft } from '../../core/music/duration-validation';
-import type { CommonPartSettings, ChordRhythm } from '../../core/music/part-settings.model';
-import { ChangeDetectionStrategy, Component, computed, inject, input, output } from '@angular/core';
-import type { ArrangedPart } from '../../core/music/part-role';
+import type { CommonPartSettings, ChordRhythm, PatternJoinMode } from '../../core/music/part-settings.model';
+import { ChangeDetectionStrategy, Component, computed, inject, input, output, signal } from '@angular/core';
 import type { PartSettingsScope } from '../../core/project/part-settings-scope';
 import { PART_CONTROLS, MANUAL_PARAMETER_TARGETS, type PartControl, type PartSettingValue, partValuesEqual } from '../../core/music/part-settings';
 import { chordRhythmMask } from '../../core/music/rhythm-pattern';
+import { isMelodyGrid, melodyGridSteps, MIN_MELODY_GRID_ATTACKS } from '../../core/music/melody-grid';
 import { DEFAULT_CUSTOM_VELOCITIES } from '../../core/music/velocity-pattern';
 import { CompactKnobComponent } from '../../shared/compact-knob.component';
 import { CompactToggleComponent } from '../../shared/compact-toggle.component';
@@ -25,10 +29,13 @@ import { SelectComponent } from '../../shared/select.component';
 import { ControlHeadingComponent, type ControlInheritance } from '../../shared/control-heading.component';
 import { PART_CONTROL_GROUPS, partControlGroup } from './part-control-groups';
 import { ProjectService } from '../../core/project/project.service';
+import { partEditorContext } from './part-editor-context';
+import { samePhraseInputs } from '../../core/music/phrase-inputs';
+import { sectionGenerationHarmony } from '../../core/music/project-harmony';
 
 @Component({
   selector: 'vc-part-settings-editor',
-  imports: [MenuSelectComponent, ParameterShortcutDirective, NgTemplateOutlet, DialogModule, CompactKnobComponent, CompactToggleComponent, ControlHeadingComponent, SelectComponent],
+  imports: [TooltipDirective, MenuSelectComponent, ParameterShortcutDirective, NgTemplateOutlet, DialogModule, CompactKnobComponent, CompactToggleComponent, ControlHeadingComponent, SelectComponent, NumericSequencePreviewComponent, CdkConnectedOverlay],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '[attr.data-control-role]': 'role()', '[style.--variation-role-color]': '"var(--role-" + role() + ")"', '[class.quick-layout]': '!showGroupTitles()', '[class.placement-editing]': 'preferences.editingQuickSettings()' },
   templateUrl: './part-settings-editor.component.html',
@@ -78,6 +85,7 @@ export class PartSettingsEditorComponent {
       : control.key === 'feedbackCount' ? ['feedbackCount', 'feedbackDuration']
       : control.key === 'velocityMin' ? ['velocityMin', 'velocityMax']
       : control.key === 'rangeMin' ? ['rangeMin', 'rangeMax']
+      : control.key === 'rhythmicReuse' ? combinedControlKeys(control.key, this.role())
       : control.key === 'ending' ? ['ending', 'style', 'form'] : [];
     return keys.flatMap(key => this.controls().filter(control => control.key === key));
   }
@@ -85,12 +93,14 @@ export class PartSettingsEditorComponent {
     if (control.key === 'rhythm' && ['hitsPerPattern', 'patternShift'].every(key => this.members(control).some(member => member.key === key))) {
       return 'PATTERN / # / SHIFT';
     }
+    if (control.key === 'rhythmicReuse') return 'REUSE / BARS / VAR LOC';
     return control.key === 'velocityMin' ? 'VEL↓↑' : control.key === 'rangeMin' ? 'MIDI↓↑' : control.key === 'ending' ? 'SENTENCE'
       : control.kind === 'number' ? this.code(control) : control.label;
   }
-  chooseNumber(control: PartControl, selection: string): void {
+  chooseNumber(control: PartControl, selection: string, select: Pick<SelectComponent, 'restoreValue'>): void {
     const value = selection;
     if (value !== '') this.settingsChanged.emit({ key: control.key, value: Number(value) });
+    if (this.role() === 'melody') select.restoreValue();
   }
   code(control: PartControl): string {
     const codes: Readonly<Record<string, string>> = {
@@ -103,6 +113,8 @@ export class PartSettingsEditorComponent {
       maxBlockChange: 'BLOCK⤒', blockJump: 'BLOCK↕', hitsPerPattern: 'HITS', euclideanPulses: 'PULSE',
       patternShift: 'SHIFT', chordSpan: 'SPAN', chordNotesStretch: 'VOICE', patternRepeat: 'REPEAT',
       noteVariation: 'VAR', pauseChance: 'PAUSE', exceptionChance: 'SPLIT', swingPercent: 'SWING',
+      syncopation: 'SYNC', rhythmicReuse: 'REUSE', pitchReuse: 'P.REUSE', articulationContrast: 'ARTIC', velocityContrast: 'VEL CT',
+      entryPlacement: 'ENTRY', rhythmicGrouping: 'GROUP', motifLength: 'MOTIF', variationLocation: 'VAR LOC',
       strumPauseChance: 'STRUM⏸︎', transitionChance: 'TRAN%', transitionSplit: 'TRAN⌖',
       offset: 'OFFS', accents: 'ACCENT',
     };
@@ -114,49 +126,117 @@ export class PartSettingsEditorComponent {
   readonly projects = inject(ProjectService);
   private readonly dialogs = inject(Dialog);
   readonly scope = input.required<PartSettingsScope>();
-  openArpeggioPattern(): void {
-    this.dialogs.open(ArpeggioPatternDialogComponent, { ariaLabel: 'Arpeggio pattern', data: { scope: this.scope() } });
+  private readonly context = computed(() => partEditorContext(this.projects.project(), this.scope()));
+  openSequence(key: PartSequenceKey): void {
+    const data = partSequenceDialogData(this.projects, this.scope(), key);
+    this.dialogs.open(NumericSequenceDialogComponent, { ariaLabel: data.editor.title, data });
   }
-  readonly arpeggioPreview = computed(() => {
+  private readonly arpeggioPreview = computed(() => {
     if (this.role() !== 'arpeggio') return null;
-    const rows = arpeggioPreviews(this.projects.project(), this.scope());
-    if (!rows.length || rows.some(row => JSON.stringify(row.values) !== JSON.stringify(rows[0].values))) return null;
+    const rows = partSequenceRows(this.projects.project(), this.scope(), 'pattern');
+    if (!rows.length || rows.some(row => !partValuesEqual(row.values, rows[0].values))) return null;
     return rows[0].values;
   });
-  readonly arpeggioPoints = computed(() => this.arpeggioPreview()?.map((value, index, values) =>
-    `${(index + .5) / values.length * 100},${(12 - value) / 24 * 100}`).join(' ') ?? '');
+  sequenceKey(control: PartControl): PartSequenceKey | undefined {
+    const { key } = control;
+    return key === 'chordNoteChoices' || key === 'melodyPatternOffsets' || key === 'arpContour' ? key : undefined;
+  }
+  sequenceValues(key: PartSequenceKey): readonly number[] | null {
+    return key === 'pattern' ? this.arpeggioPreview() : this.values()[key] as readonly number[] | null;
+  }
+  readonly sequenceRange = partSequenceRange;
+  readonly sequenceHover = signal<{ key: PartSequenceKey; index: number | null } | null>(null, {
+    equal: (a, b) => a?.key === b?.key && a?.index === b?.index,
+  });
+  readonly sequenceTooltipPositions: ConnectedPosition[] = [
+    { originX: 'center', originY: 'top', overlayX: 'center', overlayY: 'bottom', offsetY: -6 },
+    { originX: 'center', originY: 'bottom', overlayX: 'center', overlayY: 'top', offsetY: 6 },
+  ];
+  hoverSequence(key: PartSequenceKey, event: MouseEvent): void {
+    this.sequenceHover.set({ key, index: this.sequenceColumn(event, this.sequenceValues(key)?.length ?? 0) });
+  }
+  private sequenceColumn(event: MouseEvent, length: number): number | null {
+    const preview = (event.currentTarget as HTMLElement).querySelector('vc-numeric-sequence-preview');
+    const bounds = preview?.getBoundingClientRect();
+    if (!bounds?.width || !length) return null;
+    const column = Math.floor((event.clientX - bounds.left) / bounds.width * length);
+    return Math.max(0, Math.min(length - 1, column));
+  }
+  scrollSequence(key: PartSequenceKey, event: WheelEvent): void {
+    if (this.preferences.editingQuickSettings() || !event.deltaY || !this.preferences.matchesShortcut('controlWheel', event)) return;
+    const values = this.sequenceValues(key);
+    if (!values?.length) return;
+    const index = this.sequenceColumn(event, values.length);
+    if (index === null) return;
+    if (this.sequenceHover()?.key === key) this.sequenceHover.set({ key, index });
+    event.preventDefault();
+    event.stopPropagation();
+    const { minimum, maximum } = partSequenceRange(key);
+    const value = values[index] - Math.sign(event.deltaY);
+    if (value < minimum || value > maximum) return;
+    const next = [...values];
+    next[index] = value;
+    this.projects.dismissGenerationError();
+    this.projects.updatePartSettings(this.scope(), partSequencePatch(key, next), `sequence-wheel:${key}`);
+  }
   openSequencer(velocities = false): void {
-    if (!velocities && (this.role() === 'melody' || this.usesDurations())) {
+    if (!velocities && this.usesDurations()) {
       this.openDurations();
       return;
     }
     this.dialogs.open(PatternSequencerComponent, { ariaLabel: this.role() === 'drums' ? 'Drum pattern sequencer' : 'Pattern sequencer',
-      data: { scope: this.scope(), role: this.role(), velocities, melodyHits: this.melodyHits() } });
+      data: { scope: this.scope(), role: this.role(), melodyHits: this.melodyHits(), velocities } });
   }
   private openDurations(flipped?: boolean): void {
     this.dialogs.open(DurationsDialogComponent, { ariaLabel: `Custom ${this.role()} durations`,
       data: { scope: this.scope(), flipped } });
   }
   readonly usesDurations = computed(() => this.values()['rhythm'] === 'durations');
+  private readonly usesMelodyGrid = computed(() => this.role() === 'melody' && this.context().rows.some(row => isMelodyGrid(row['rhythm'])));
   readonly emptyAllowedValues: readonly number[] = [];
-  readonly role = input.required<ArrangedPart>();
-  readonly values = input.required<Readonly<Record<string, PartSettingValue | null>>>();
-  readonly overriddenKeys = input<readonly string[]>([]);
-  readonly local = input(false);
+  readonly role = computed(() => this.context().role);
+  readonly values = computed(() => this.context().values);
+  readonly overriddenKeys = computed(() => this.context().overriddenKeys);
+  readonly local = computed(() => 'sectionId' in this.scope());
   readonly advanced = input(true);
   readonly inspectorOnly = input(false);
   readonly showGroupTitles = input(true);
-  readonly melodyHits = input(16);
+  private readonly phraseProject = computed(() => this.projects.project(), { equal: samePhraseInputs });
+  readonly melodyHits = computed(() => {
+    const project = this.phraseProject(), scope = this.scope();
+    const section = 'sectionId' in scope ? project.arrangement.find(section => section.id === scope.sectionId) : undefined;
+    return (section ? sectionGenerationHarmony(project, section, 'melody').degrees : project.progression).length * 16;
+  });
   readonly settingsChanged = output<{ readonly key: string; readonly value: PartSettingValue }>();
   readonly inheritRequested = output<string | readonly string[]>();
   private textEditValues: Readonly<Record<string, PartSettingValue | null>> | null = null;
   readonly phraseModes = computed(() => {
-    const scope = this.scope() ?? { kind: 'global-role', role: this.role() };
     const project = this.projects.project();
-    const section = 'sectionId' in scope ? project.arrangement.find(section => section.id === scope.sectionId) : undefined;
-    return project.tracks.filter(track => 'trackId' in scope ? track.id === scope.trackId : track.role === scope.role)
+    const { tracks, section } = this.context();
+    return tracks
       .map(track => trackPhraseSource(track, section, project).endsWith('edited'));
   });
+  private readonly reuseActivity = computed(() => {
+    const { rows } = this.context();
+    const manual = this.phraseModes();
+    const active = rows.filter((row, index) =>
+      !manual[index] && row['rhythm'] === 'melody1' && Number(row['rhythmicReuse']) > 0).length;
+    return active === 0 ? 'none' : active < rows.length ? 'some' : 'all';
+  });
+  reuseMemberInactive(key: string): boolean {
+    return (key === 'motifLength' || key === 'variationLocation') && this.reuseActivity() === 'none';
+  }
+  memberDescription(member: PartControl): string {
+    const description = member.description ?? '';
+    if (this.reuseMemberInactive(member.key)) return 'Increase Rhythmic Reuse to use this value.';
+    if (member.key !== 'motifLength' && member.key !== 'variationLocation') return description;
+    const phraseBars = this.projects.project().melodyGlobal?.phraseBars ?? DEFAULT_MELODY_GLOBAL.phraseBars;
+    const bars = this.values()['motifLength'];
+    const phraseHint = member.key === 'motifLength' && typeof bars === 'number' && bars >= phraseBars
+      ? ' The motif uses the whole phrase at this length.' : '';
+    const scopeHint = this.reuseActivity() === 'some' ? ' Used only by selected tracks with automatic rhythm and reuse enabled.' : '';
+    return description + phraseHint + scopeHint;
+  }
   readonly controls = computed(() => PART_CONTROLS[this.role()].filter((control) =>
     (this.preferences.editingQuickSettings() || (control.key in MANUAL_PARAMETER_TARGETS
       ? this.phraseModes().some(Boolean) && (control.key !== 'manualTranspose' || this.role() !== 'drums')
@@ -165,11 +245,17 @@ export class PartSettingsEditorComponent {
     (this.inspectorOnly() ? !this.isQuick(control.key)
       : this.advanced() || this.isQuick(control.key)) &&
     (this.preferences.editingQuickSettings() || (
-    (!['rangeMin', 'rangeMax', 'tension', 'ending', 'style', 'form'].includes(control.key) || this.role() !== 'melody' || (this.projects.project().melodyGlobal?.contextualMelody ?? true)) &&
-    (!this.usesDurations() || this.role() !== 'melody'
-      || !['speed', 'pauseChance', 'fillPauses', 'splitChance', 'startNoteChance'].includes(control.key)) &&
+    (!['rangeMin', 'rangeMax', 'tension', 'ending', 'style', 'form', 'syncopation', 'rhythmicReuse', 'entryPlacement', 'rhythmicGrouping', 'motifLength', 'variationLocation', 'pitchReuse', 'articulationContrast', 'velocityContrast'].includes(control.key)
+      || this.role() !== 'melody' || (this.projects.project().melodyGlobal?.contextualMelody ?? true)) &&
+    (this.role() !== 'melody' || (
+      (this.usesMelodyGrid() || !['hitsPerPattern', 'patternShift', 'euclideanPulses', 'patternJoinMode'].includes(control.key)) &&
+      (!this.usesDurations() && !isMelodyGrid(this.values()['rhythm'])
+        || !['speed', 'pauseChance', 'fillPauses', 'fillPausesPerChord', 'splitChance', 'startNoteChance', 'syncopation',
+          'rhythmicReuse', 'entryPlacement', 'rhythmicGrouping', 'motifLength', 'variationLocation'].includes(control.key)) &&
+      (!isMelodyGrid(this.values()['rhythm']) || control.key !== 'swingPercent')
+    )) &&
     (this.role() !== 'melody' || !(this.projects.project().melodyGlobal?.contextualMelody ?? true)
-      || !['fillPauses', 'fillPausesPerChord', 'patternFlexible', 'tonicNoteTarget', 'modeNoteTarget', 'chordNoteTarget', 'emphasizeKey'].includes(control.key)) &&
+       || !['accents', 'fillPauses', 'fillPausesPerChord', 'patternFlexible', 'tonicNoteTarget', 'modeNoteTarget', 'chordNoteTarget', 'emphasizeKey'].includes(control.key)) &&
     (!this.usesDurations() || this.role() === 'melody' || !['patternShift', 'chordSpan', 'patternRepeat', 'patternJoinMode', 'euclideanPulses', 'useCustomVelocities', 'customVelocities', 'pauseChance', 'exceptionChance', ...(this.role() === 'bass' ? ['hitsPerPattern'] : [])].includes(control.key)) &&
     (this.values()['rhythm'] !== 'melody' || !['hitsPerPattern', 'patternShift', 'chordSpan', 'patternRepeat',
       ...(this.melodyHits() > 32 ? ['customVelocities', 'useCustomVelocities'] : [])].includes(control.key)) &&
@@ -184,7 +270,7 @@ export class PartSettingsEditorComponent {
       || (this.role() === 'bass' && this.values()['rhythm'] === 'bass1'))))));
   readonly controlGroups = computed(() => PART_CONTROL_GROUPS.map(group => ({
     id: group.id, label: group.label,
-    controls: this.controls().filter(control => !['patternSeed', 'feedbackDuration', 'velocityMax', 'rangeMax', 'style', 'form'].includes(control.key)
+    controls: this.controls().filter(control => !['patternSeed', 'feedbackDuration', 'velocityMax', 'rangeMax', 'style', 'form', 'motifLength', 'variationLocation'].includes(control.key)
       && (!['hitsPerPattern', 'patternShift'].includes(control.key) || !this.controls().some(control => control.key === 'rhythm'))
       && partControlGroup(control.key) === group.id),
   })).filter(group => group.controls.length > 0));
@@ -195,7 +281,8 @@ export class PartSettingsEditorComponent {
     return (values['customVelocities'] as readonly number[] ?? DEFAULT_CUSTOM_VELOCITIES).slice(0, values['rhythm'] === 'melody' ? this.melodyHits() : values['hitsPerPattern'] as number ?? 8);
   });
   readonly rhythmPreview = computed(() => {
-    if (this.usesDurations() || this.role() === 'melody' || this.values()['rhythm'] === 'melody' || (this.role() === 'bass' && this.values()['rhythm'] === 'bass1')) return undefined;
+    if (this.usesDurations() || (this.role() === 'melody' && !this.usesMelodyGrid()) || this.values()['rhythm'] === 'melody'
+      || (this.role() === 'bass' && this.values()['rhythm'] === 'bass1')) return undefined;
     const values = this.values();
     const keys = ['rhythm', 'hitsPerPattern', 'patternShift', 'patternFlip',
       ...(values['rhythm'] === 'euclid' ? ['euclideanPulses'] : []),
@@ -216,6 +303,11 @@ export class PartSettingsEditorComponent {
   });
   readonly rhythmPreviewLabel = computed(() => {
     const pattern = this.rhythmPreview();
+    if (pattern && this.role() === 'melody') {
+      const join = this.values()['patternJoinMode'] as PatternJoinMode | null;
+      return join === null ? 'Mixed Pattern Join settings. Edit the rhythm grid for each track.'
+        : `${melodyGridSteps(pattern, join).filter(value => value > 0).length} attacks per chord after Pattern Join. Edit the rhythm grid.`;
+    }
     return pattern ? `${pattern.filter((slot) => slot > 0).length} enabled slots in the ${pattern.length}-cell base rhythm. Span and Repeat change its placement; Pause and Fill can suppress notes; zero velocity silences individual hits.`
       : 'Mixed rhythm settings. Select an individual track to see its rhythm.';
   });
@@ -224,10 +316,10 @@ export class PartSettingsEditorComponent {
     const scope = this.scope();
     if (!('sectionId' in scope)) return new Set<string>();
     const project = this.projects.project();
-    const section = project.arrangement.find(section => section.id === scope.sectionId);
+    const { section, tracks } = this.context();
     if (!section) return new Set<string>();
     const keys = new Set<string>();
-    for (const track of project.tracks.filter(track => scope.kind === 'section-track' ? track.id === scope.trackId : track.role === scope.role)) {
+    for (const track of tracks) {
       const choice = section.variations?.choices.find(choice => choice.trackId === track.id);
       if (!choice) continue;
       const inspection = inspectArrangementVariation(track, section, choice, project.melodyGlobal);
@@ -248,10 +340,7 @@ export class PartSettingsEditorComponent {
 
   parameterFrozen(key: string): boolean {
     if (this.local()) return this.overriddenKeys().includes(key);
-    const scope = this.scope();
-    return this.projects.project().tracks.some(track => (scope.kind === 'global-track'
-      ? track.id === scope.trackId : scope.kind === 'global-role' && track.role === scope.role)
-      && track.parameterLocks?.includes(key));
+    return this.context().tracks.some(track => track.parameterLocks?.includes(key));
   }
 
   categoryFreezeState(controls: readonly PartControl[]): 'none' | 'partial' | 'all' {
@@ -263,9 +352,8 @@ export class PartSettingsEditorComponent {
   }
 
   lockState(control: PartControl): boolean | 'mixed' {
-    const scope = this.scope();
-    const tracks = this.projects.project().tracks.filter(track => scope.kind === 'global-track'
-      ? track.id === scope.trackId : scope.kind === 'global-role' && track.role === scope.role);
+    if (this.local()) return false;
+    const tracks = this.context().tracks;
     const keys = combinedControlKeys(control.key, this.role());
     const states = tracks.flatMap(track => keys.map(key => track.parameterLocks?.includes(key) ?? false));
     return states.length > 0 && states.every(Boolean) ? true : states.some(Boolean) ? 'mixed' : false;
@@ -278,8 +366,7 @@ export class PartSettingsEditorComponent {
       return;
     }
     const scope = this.scope();
-    const tracks = this.projects.project().tracks.filter(track => scope.kind === 'global-track'
-      ? track.id === scope.trackId : scope.kind === 'global-role' && track.role === scope.role);
+    const tracks = this.context().tracks;
     const locked = tracks.length > 0 && tracks.every(track => keys.every(key => track.parameterLocks?.includes(key)));
     this.projects.setParameterLocks(scope, keys, !locked);
   }
@@ -293,7 +380,7 @@ export class PartSettingsEditorComponent {
   }
 
   flipControl(control: PartControl): PartControl | undefined {
-    if (control.key === 'rhythm' && this.role() === 'melody' && !this.usesDurations()) return undefined;
+    if (control.key === 'rhythm' && this.role() === 'melody' && !this.usesDurations() && !this.usesMelodyGrid()) return undefined;
     if (control.key === 'rhythm' && this.role() === 'bass' && this.values()['rhythm'] === 'bass1'
         && !this.preferences.editingQuickSettings()) return undefined;
     const key = control.key === 'rhythm' ? 'patternFlip' : control.key === 'chordSpanFill' ? 'fillFlip' : undefined;
@@ -325,6 +412,7 @@ export class PartSettingsEditorComponent {
   }
 
   minimum(control: PartControl): number {
+    if (this.role() === 'melody' && control.key === 'hitsPerPattern') return MIN_MELODY_GRID_ATTACKS;
     return control.key === 'velocityMax' && typeof this.values()['velocityMin'] === 'number'
       ? this.values()['velocityMin'] as number : control.minimum!;
   }
@@ -344,6 +432,7 @@ export class PartSettingsEditorComponent {
       return;
     }
     this.settingsChanged.emit({ key: control.key, value: typeof control.options?.[0] === 'number' ? Number(value) : value });
+    if (this.role() === 'melody') select?.restoreValue();
   }
 
   textValue(control: PartControl): string {

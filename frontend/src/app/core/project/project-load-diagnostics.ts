@@ -2,9 +2,10 @@ import { projectDrumPitches, validDrumSlots } from './project-drum-kit';
 import { type ArrangedPart, ARRANGED_PARTS } from '../music/part-role';
 import type { PartSettingsPatch } from '../music/part-settings.model';
 import { type SectionType, SECTION_TYPES } from './arrangement.model';
-import { KEYS, validProgressionChords } from '../music/harmony';
+import { validProgressionChords } from '../music/harmony';
 import { isScaleMode } from '../music/scales';
 import { validVolumePercent } from '../audio/mix-values';
+import { decodeTrackInstrumentTone } from '../audio/instrument-tone';
 import { PART_CONTROLS, decodePartPatch, validVelocityRange } from '../music/part-settings';
 import { MAX_DRUM_SOUNDS, isDrumPitch } from '../music/drum-instruments';
 import { decodeMelodyGlobal } from '../music/melody-global-settings';
@@ -12,10 +13,12 @@ import { decodeHarmonySettings } from '../music/harmony-voicing';
 import { DEFAULT_TRACK_POLICIES, decodeTrackGenerationPolicy, validTrackGenerationMetadata } from '../music/track-generation';
 import { DEFAULT_INSTRUMENT_POLICIES, decodeInstrumentPolicy, validInstrumentPolicies } from '../music/instrument-generation';
 import { decodeTracks, decodeEditedPhrases, isPhrase } from './project-track-decoder';
+import { decodePhraseGlideEdits } from './project-glide-decoder';
 import { decodeArrangement, MAX_ARRANGEMENT_SECTIONS, MAX_ARRANGEMENT_MEASURES } from './project-arrangement-decoder';
 import type { SectionTypeChanceSettings } from './section-type-chances';
 import { decodeStoredArrangement, decodeStoredTrackPresence } from './project-storage';
 import { validSectionVariations, validVariationPolicy } from '../music/arrangement-variations';
+import { validateMelodyGrids } from './project-codec';
 
 /** Gather diagnostics only after rejection; these messages do not define acceptance rules. */
 export function projectLoadIssues(value: unknown, chances: SectionTypeChanceSettings, random: () => number): readonly string[] {
@@ -60,15 +63,15 @@ export function projectLoadIssues(value: unknown, chances: SectionTypeChanceSett
     check(`${path}.panPercent`, Number.isInteger(fields['panPercent']) && Math.abs(fields['panPercent'] as number) <= 100, 'expected an integer from -100 to 100');
     for (const key of ['muted', 'solo']) check(`${path}.${key}`, typeof fields[key] === 'boolean', 'expected a boolean');
   };
-  const required = ['name', 'key', 'scale', 'tempoBpm', 'seed', 'progression', 'editedPhrases', 'tracks', 'arrangement'];
+  const required = ['name', 'scale', 'tempoBpm', 'seed', 'progression', 'editedPhrases', 'tracks', 'arrangement'];
   const project = object(value, 'project', required, [...required, 'schemaVersion', 'transposeSemitones', 'progressionChords',
-    'melodyGlobal', 'harmonySettings', 'trackGenerationPolicies', 'trackRerollCounts', 'instrumentGenerationPolicies', 'arrangementVariationPolicy', 'drumSlots']);
+    'melodyGlobal', 'harmonySettings', 'trackGenerationPolicies', 'trackRerollCounts', 'instrumentGenerationPolicies', 'arrangementVariationPolicy', 'drumSlots', 'soundbankName']);
   if (project) {
+    if (project['soundbankName'] !== undefined) check('project.soundbankName', typeof project['soundbankName'] === 'string', 'expected a soundbank name');
     check('project.drumSlots', validDrumSlots(project['drumSlots']), `expected up to ${MAX_DRUM_SOUNDS} unique percussion pitches mapped to unique notes 36–${36 + MAX_DRUM_SOUNDS - 1}`);
     if (project['arrangementVariationPolicy'] !== undefined) check('project.arrangementVariationPolicy',
       validVariationPolicy(project['arrangementVariationPolicy'], Array.isArray(project['tracks']) ? project['tracks'].length : 0), 'expected a valid variation policy');
     check('project.name', typeof project['name'] === 'string', 'expected a string');
-    check('project.key', KEYS.includes(project['key'] as string), `expected one of ${KEYS.join(', ')}`);
     check('project.scale', isScaleMode(project['scale']), 'expected a supported scale/mode');
     check('project.tempoBpm', Number.isInteger(project['tempoBpm']) && (project['tempoBpm'] as number) >= 30 && (project['tempoBpm'] as number) <= 240, 'expected an integer from 30 to 240');
     const seed = project['seed'];
@@ -82,15 +85,22 @@ export function projectLoadIssues(value: unknown, chances: SectionTypeChanceSett
     if (Array.isArray(tracks)) tracks.forEach((raw, index) => {
       const path = `project.tracks[${index}]`;
       const keys = ['id', 'role', 'name', 'midiChannel', 'mix', 'generatorSettings'];
-      const track = object(raw, path, keys, [...keys, 'editedPhrase', 'phraseEdits', 'rerollLocked', 'parameterLocks', 'instrumentLocked', 'instrumentPool', 'orderOffset']);
+      const track = object(raw, path, keys, [...keys, 'editedPhrase', 'phraseEdits', 'phraseGlides', 'voiceMode', 'glideMs', 'instrumentTone', 'rerollLocked', 'parameterLocks', 'instrumentLocked', 'instrumentPool', 'orderOffset', 'drumPan']);
       if (!track) return;
       mix(track['mix'], `${path}.mix`);
       const role = track['role'] as ArrangedPart;
       check(`${path}.role`, ARRANGED_PARTS.includes(role), `expected one of ${ARRANGED_PARTS.join(', ')}`);
+      if (track['drumPan'] !== undefined) {
+        check(`${path}.drumPan`, role === 'drums' && (track['drumPan'] === 'auto' || track['drumPan'] === 'fixed'), 'expected auto or fixed on a drum track');
+      }
+      if (track['instrumentTone'] !== undefined) check(`${path}.instrumentTone`, role !== 'drums' && decodeTrackInstrumentTone(track['instrumentTone']) !== undefined,
+        'expected a soundbank name and in-range instrument tone settings on a melodic track');
       check(`${path}.id`, typeof track['id'] === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(track['id']), 'expected 1–64 letters, digits, underscores, or hyphens');
       check(`${path}.name`, typeof track['name'] === 'string' && !!track['name'].trim() && track['name'].length <= 48, 'expected a nonempty name of at most 48 characters');
       check(`${path}.midiChannel`, Number.isInteger(track['midiChannel']) && (track['midiChannel'] as number) >= 1 && (track['midiChannel'] as number) <= 16 && (role !== 'drums' || track['midiChannel'] === 10), 'expected channel 1–16 (10 for drums)');
       if (ARRANGED_PARTS.includes(role)) settings(role, track['generatorSettings'], `${path}.generatorSettings`);
+      if (track['phraseGlides'] !== undefined) check(`${path}.phraseGlides`, !!decodePhraseGlideEdits(track['phraseGlides']),
+        'invalid controller lane, beat range, or glide segments');
       check(path, !!decodeTracks([raw]), 'invalid track identity, name, channel, locks, instrument pool, settings, or phrase');
       check(`${path}.id`, !tracks.slice(0, index).some(previous => previous?.id === track['id']), 'duplicate track ID');
     });
@@ -126,14 +136,20 @@ export function projectLoadIssues(value: unknown, chances: SectionTypeChanceSett
     check('project.arrangement', Array.isArray(arrangement) && arrangement.length >= 1 && arrangement.length <= MAX_ARRANGEMENT_SECTIONS, `expected 1–${MAX_ARRANGEMENT_SECTIONS} sections`);
     if (Array.isArray(arrangement)) arrangement.forEach((raw, index) => {
       const path = `project.arrangement[${index}]`;
-      const section = object(raw, path, ['id', 'type', 'measures'], ['id', 'type', 'measures', 'context', 'customChords', 'customDurations', 'chordDegrees',
-        'useMelodyHarmony', 'variations', 'trackPresence', 'rolePartOverrides', 'trackPartOverrides', 'trackPhrases', 'generatedTrackIds', 'parts', 'partChances', 'trackParts', 'trackPartChances']);
+      const section = object(raw, path, ['id', 'type', 'measures'], ['id', 'type', 'measures', 'context', 'manualPhraseMode', 'customChords', 'customDurations', 'chordDegrees',
+        'useMelodyHarmony', 'variations', 'trackPresence', 'rolePartOverrides', 'trackPartOverrides', 'trackPhrases', 'trackGlides', 'generatedTrackIds', 'parts', 'partChances', 'trackParts', 'trackPartChances']);
       if (!section) return;
       check(`${path}.type`, SECTION_TYPES.includes(section['type'] as SectionType), `expected one of ${SECTION_TYPES.join(', ')}`);
       check(`${path}.measures`, Number.isInteger(section['measures']) && (section['measures'] as number) >= 1 && (section['measures'] as number) <= 32, 'expected an integer from 1 to 32');
       for (const [role, patch] of Object.entries(section['rolePartOverrides'] ?? {})) if (ARRANGED_PARTS.includes(role as ArrangedPart)) settings(role as ArrangedPart, patch, `${path}.rolePartOverrides.${role}`, true);
       const decodedTracks = decodeTracks(tracks);
       if (decodedTracks) {
+        if (section['trackGlides'] !== undefined) {
+          const ids = decodedTracks.map(track => track.id);
+          const glides = object(section['trackGlides'], `${path}.trackGlides`, [], ids);
+          for (const [id, edits] of Object.entries(glides ?? {})) check(`${path}.trackGlides.${id}`, !!decodePhraseGlideEdits(edits),
+            'invalid controller lane, beat range, or glide segments');
+        }
         if (section['variations'] !== undefined) check(`${path}.variations`, validSectionVariations(section['variations'], decodedTracks),
           'expected an exact Java long seed, valid policy, and up to four unique role-compatible track choices');
         if (section['trackPresence'] !== undefined) check(`${path}.trackPresence`,
@@ -150,6 +166,10 @@ export function projectLoadIssues(value: unknown, chances: SectionTypeChanceSett
     if (Array.isArray(arrangement)) check('project.arrangement', arrangement.reduce((total, section) => total + (section?.measures ?? 0), 0) <= MAX_ARRANGEMENT_MEASURES, `total length must not exceed ${MAX_ARRANGEMENT_MEASURES} measures`);
     const decodedTracks = decodeTracks(tracks), editedPhrases = decodeEditedPhrases(project['editedPhrases']);
     const decodedArrangement = decodedTracks ? decodeArrangement(decodeStoredArrangement(arrangement, decodedTracks), decodedTracks, 0n, chances, random) : undefined;
+    if (decodedTracks && decodedArrangement) {
+      try { validateMelodyGrids({ tracks: decodedTracks, arrangement: decodedArrangement }); }
+      catch (error) { issues.push(`project: ${(error as Error).message}`); }
+    }
     if (decodedTracks && editedPhrases && decodedArrangement) check('project.drums',
       projectDrumPitches({ tracks: decodedTracks, editedPhrases, arrangement: decodedArrangement }).length <= MAX_DRUM_SOUNDS,
       `a project supports at most ${MAX_DRUM_SOUNDS} distinct drum sounds, including retained manual notes`);

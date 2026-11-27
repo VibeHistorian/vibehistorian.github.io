@@ -2,23 +2,44 @@ import { DEFAULT_MIDI_PPQ, validMidiPpq } from '../music/midi-resolution';
 import { decodeVariationRerolls, type VariationRerollPreferences } from './variation-reroll-preferences';
 import type { VariationKind } from '../music/arrangement-variation.model';
 import { fixedMouseButton, defaultShortcuts, shortcutFromEvent, sameShortcut, type Shortcut, type ShortcutId } from './shortcuts';
-import { computed, Injectable, signal } from '@angular/core';
+import { computed, inject, Injectable, signal } from '@angular/core';
 import { EXPORT_NAME_FIELDS, type ExportNameField } from '../project/export-filename';
 import { type ArrangedPart, ARRANGED_PARTS } from '../music/part-role';
-import { decodeAppearance, adjustColor, COLOR_ADJUSTMENTS, defaultAppearance, FONT_CHOICES, isRoleColor, roleColorTokens, PANEL_LAYOUT_OPTIONS, type PanelLayout, WINDOW_WIDTH_OPTIONS, type WindowWidthLimit, type ColorAdjustment, type FontArea } from './appearance';
+import { decodeAppearance, adjustedPalette, COLOR_ADJUSTMENTS, COLOR_ADJUSTMENT_SCOPE_OPTIONS, defaultAppearance, FONT_CHOICES, isRoleColor, roleColorTokens, PANEL_LAYOUT_OPTIONS, type PanelLayout, WINDOW_WIDTH_OPTIONS, type WindowWidthLimit, type ColorAdjustment, type FontArea } from './appearance';
 import { PART_CONTROLS } from '../music/part-settings';
 import type { DrumMappingPreference } from '../music/drum-instruments';
 import { THEME_COLORS, themeColorTokens, type ThemeColor } from './theme';
 import { randomAppearance, type AppearanceMode } from './random-appearance';
 import { SCORE_NOTE_SHAPES, type ScoreNoteShape, combinedControlKeys, decodeUiPreferences, defaultQuickSettings, defaultUiPreferences, type QuickSettings, type UiPreferences } from './ui-preferences';
 
-const STORAGE_KEY = 'vibecomposer.ui-preferences.v1';
+import { SettingsStorage, UI_PREFERENCES_KEY } from './settings-storage';
+import { SECTION_TYPES, type SectionType } from '../project/arrangement.model';
+import { DEFAULT_SECTION_TYPE_CHANCES, validSectionChance } from '../project/section-type-chances';
 
 @Injectable({ providedIn: 'root' })
 export class UiPreferencesService {
-  private readonly state = signal(this.load());
+  private readonly storage = inject(SettingsStorage);
+  private readonly state = signal(decodeUiPreferences(this.storage.read(UI_PREFERENCES_KEY)) ?? defaultUiPreferences());
+  private latestWrite?: Promise<void>;
   private readonly draft = signal<QuickSettings | null>(null);
   readonly preferences = this.state.asReadonly();
+  readonly drumRerollMode = computed(() => this.state().drumRerollMode);
+  setDrumRerollMode(value: string): void {
+    if (value === 'kit' || value === 'legacy') this.commit({ ...this.state(), drumRerollMode: value });
+  }
+  readonly sectionTypeChances = computed(() => this.state().sectionTypeChances);
+  setSectionTypeChance(type: SectionType, role: ArrangedPart, chance: number): void {
+    if (!SECTION_TYPES.includes(type) || !ARRANGED_PARTS.includes(role) || !validSectionChance(chance)) return;
+    const sectionTypeChances = this.sectionTypeChances();
+    this.commit({ ...this.state(), sectionTypeChances: {
+      ...sectionTypeChances, [type]: { ...sectionTypeChances[type], [role]: chance },
+    } });
+  }
+  resetSectionTypeChances(): void {
+    this.commit({ ...this.state(), sectionTypeChances: DEFAULT_SECTION_TYPE_CHANCES });
+  }
+  setRecordingOption(key: 'recordingDiscardOnLoop' | 'recordingLockGrid' | 'recordingOtherTracks' | 'recordingCountIn' | 'recordingTick' | 'keyboardNoteInput' | 'keyboardMatchScale', value: boolean): void { this.commit({ ...this.state(), [key]: value }); }
+  setRecordingMode(value: string): void { if (value === 'count-in' || value === 'armed') this.commit({ ...this.state(), recordingMode: value }); }
   readonly midiPpq = computed(() => this.state().midiPpq ?? DEFAULT_MIDI_PPQ);
   setMidiPpq(value: number): void {
     if (validMidiPpq(value)) this.commit({ ...this.state(), midiPpq: value });
@@ -63,6 +84,7 @@ export class UiPreferencesService {
     if (SCORE_NOTE_SHAPES.some(choice => choice.value === value)) this.commit({ ...this.state(), scoreNoteShape: value as ScoreNoteShape });
   }
   readonly scoreGhostNotes = computed(() => this.state().scoreGhostNotes);
+  readonly shrinkPianoRollToVisibleNotes = computed(() => this.state().shrinkPianoRollToVisibleNotes);
   readonly restartPlaybackOnCompose = computed(() => this.state().restartPlaybackOnCompose);
   readonly replaceCurrentProjectTab = computed(() => this.state().replaceCurrentProjectTab);
   setReplaceCurrentProjectTab(enabled: boolean): void {
@@ -166,20 +188,17 @@ export class UiPreferencesService {
     this.commit({ ...this.state(), appearance: { ...appearance, progressiveTrackColoring: !appearance.progressiveTrackColoring } });
   }
 
-  toggleHueShiftRoles(): void {
+  setColorAdjustmentScope(key: ColorAdjustment, value: string): void {
+    const scope = COLOR_ADJUSTMENT_SCOPE_OPTIONS.find(option => option.value === value)?.value;
+    if (!scope || !COLOR_ADJUSTMENTS.some(choice => choice.key === key)) return;
     const appearance = this.appearance();
-    this.commit({ ...this.state(), appearance: { ...appearance, hueShiftRoles: !appearance.hueShiftRoles } });
+    this.commit({ ...this.state(), appearance: { ...appearance,
+      colorAdjustmentScopes: { ...appearance.colorAdjustmentScopes, [key]: scope } } });
   }
 
   applyAdjustmentsToBaseColors(): void {
     const appearance = this.appearance();
-    const roleAdjustments = { ...appearance.colorAdjustments,
-      hueShift: appearance.hueShiftRoles ? appearance.colorAdjustments.hueShift : 0 };
-    this.commit({ ...this.state(), appearance: { ...appearance,
-      themeColors: Object.fromEntries(THEME_COLORS.map(({ key }) =>
-        [key, adjustColor(appearance.themeColors[key], appearance.colorAdjustments)])) as typeof appearance.themeColors,
-      roleColors: Object.fromEntries(ARRANGED_PARTS.map(role =>
-        [role, adjustColor(appearance.roleColors[role], roleAdjustments)])) as typeof appearance.roleColors,
+    this.commit({ ...this.state(), appearance: { ...appearance, ...adjustedPalette(appearance),
       colorAdjustments: { brightness: 0, hueShift: 0, saturation: 0 },
     } });
   }
@@ -223,15 +242,14 @@ export class UiPreferencesService {
     })) style.setProperty(name, value);
     const width = preferences.appearance.windowWidthLimit;
     style.setProperty('--workspace-max-width', width === 'none' ? '100vw' : `${width}px`);
-    const adjust = (color: string) => adjustColor(color, preferences.appearance.colorAdjustments);
-    const colors = Object.fromEntries(THEME_COLORS.map(({ key }) => [key, adjust(preferences.appearance.themeColors[key])])) as typeof preferences.appearance.themeColors;
-    for (const [name, color] of Object.entries(themeColorTokens(colors, preferences.appearance.scoreRowBrightness, preferences.appearance.scoreGridBrightness))) style.setProperty(name, color);
+    const { scoreRowBrightness, scoreGridBrightness } = preferences.appearance;
+    const { themeColors, uiColors, roleColors } = adjustedPalette(preferences.appearance);
+    for (const [name, color] of Object.entries(themeColorTokens(themeColors, scoreRowBrightness, scoreGridBrightness, uiColors))) {
+      style.setProperty(name, color);
+    }
     for (const [area, font] of Object.entries(preferences.appearance.fonts)) style.setProperty(`--font-${area}`, font);
-    const roleAdjustments = { ...preferences.appearance.colorAdjustments,
-      hueShift: preferences.appearance.hueShiftRoles ? preferences.appearance.colorAdjustments.hueShift : 0 };
     for (const role of ARRANGED_PARTS) {
-      const color = adjustColor(preferences.appearance.roleColors[role], roleAdjustments);
-      for (const [name, value] of Object.entries(roleColorTokens(role, color, colors))) style.setProperty(name, value);
+      for (const [name, value] of Object.entries(roleColorTokens(role, roleColors[role], themeColors))) style.setProperty(name, value);
     }
   }
 
@@ -261,6 +279,12 @@ export class UiPreferencesService {
   toggleScoreOutlineOtherTracks(): void { this.commit({ ...this.state(), scoreOutlineOtherTracks: !this.scoreOutlineOtherTracks() }); }
 
   toggleScoreGhostNotes(): void { this.commit({ ...this.state(), scoreGhostNotes: !this.scoreGhostNotes() }); }
+  setPatternSequencerRowsPerBar(enabled: boolean): void {
+    this.commit({ ...this.state(), patternSequencerRowsPerBar: enabled });
+  }
+  setShrinkPianoRollToVisibleNotes(enabled: boolean): void {
+    this.commit({ ...this.state(), shrinkPianoRollToVisibleNotes: enabled });
+  }
   toggleRestartPlaybackOnCompose(): void { this.commit({ ...this.state(), restartPlaybackOnCompose: !this.restartPlaybackOnCompose() }); }
   toggleLimitInstrumentsToPool(): void { this.commit({ ...this.state(), limitInstrumentsToPool: !this.limitInstrumentsToPool() }); }
   setComposeBpmBound(key: 'composeBpmMin' | 'composeBpmMax', value: number): void {
@@ -281,26 +305,25 @@ export class UiPreferencesService {
     } catch { return false; }
   }
   exportJson(): string { return JSON.stringify(this.state(), null, 2); }
+  hasStoredPreferences(): boolean {
+    return this.storage.read(UI_PREFERENCES_KEY) != null;
+  }
+  flushPersistence(): Promise<void> { return this.latestWrite ?? Promise.resolve(); }
   importJson(json: string): boolean {
     try {
-      const preferences = decodeUiPreferences(JSON.parse(json));
+      const data = JSON.parse(json);
+      const preferences = decodeUiPreferences(data);
       if (!preferences) return false;
-      this.commit(preferences);
+      this.commit(data.sectionTypeChances === undefined
+        ? { ...preferences, sectionTypeChances: this.sectionTypeChances() } : preferences);
       this.draft.set(null);
       return true;
     } catch { return false; }
   }
-  private load(): UiPreferences {
-    try {
-      const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-      if (raw) return decodeUiPreferences(JSON.parse(raw)) ?? defaultUiPreferences();
-    } catch { /* Storage may be unavailable. */ }
-    return defaultUiPreferences();
-  }
   private commit(preferences: UiPreferences): void {
     this.applyAppearance(preferences);
     this.state.set(preferences);
-    try { globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(preferences)); }
-    catch { /* Keep preferences usable in memory when storage is unavailable. */ }
+    this.latestWrite = this.storage.write(UI_PREFERENCES_KEY, preferences)
+      .catch(error => console.warn('Could not save UI preferences to IndexedDB.', error));
   }
 }

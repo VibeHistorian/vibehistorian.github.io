@@ -2,42 +2,49 @@ import { transferManualParameters } from '../music/manual-phrase-processing';
 import { followHarmonyMode } from '../music/harmony-mode';
 import { MAX_DRUM_SOUNDS } from '../music/drum-instruments';
 import { projectDrumPitches, reconcileDrumKit } from './project-drum-kit';
+import { drumKitSectionPatch, rerollDrumKit, type DrumKitRerollScope } from './project-drum-reroll';
 import { copyArrangementPhrase, type ArrangementPhraseCopy } from './arrangement-phrase-copy';
-import { samePhraseInputs } from '../music/phrase-inputs';
+import { samePhraseInputs, sameProjectExceptVolume } from '../music/phrase-inputs';
 import type { TrackDuplicationOptions } from './track-duplication';
 import * as arrangementCommands from './project-arrangement-commands';
 import { fitVariationCapacity } from './arrangement-variation-capacity';
 import { DEFAULT_VARIATION_POLICY, pruneVariations, validVariationPolicy } from '../music/arrangement-variations';
 import type { VariationPolicy } from '../music/arrangement-variation.model';
 import type { VariationDraft, VariationDraftOptions } from './arrangement-variation-draft';
-import { loadTrackPreset } from './track-presets';
+import { loadSectionRolePreset, loadTrackPreset } from './track-presets';
+import { assignTrackMidiChannel } from './track-midi-channel';
 import { decodeMelody, decodeBass, decodeChords, decodeArpeggio, decodeDrums } from './project-part-decoder';
 import { isPhrase, isPhraseRangeEdits } from './project-track-decoder';
 import { appendPhraseRangeEdit, hasManualPhrase, type PhraseRangeEdit } from '../music/phrase-range-edit';
-import { decodeProject, isProject } from './project-codec';
+import { appendPhraseGlideEdit, type PhraseGlideEdit } from '../music/phrase-glides';
+import { decodePhraseGlideEdits } from './project-glide-decoder';
+import { validTrackVoicing, type TrackVoicing } from '../music/track-voicing';
+import { decodeProject, isProject, validateMelodyGrids } from './project-codec';
 import { formatProjectJson } from './project-json';
 import { encodeProjectStorage } from './project-storage';
 import { ProjectPersistence } from './project-persistence';
+import { WorkspaceStorage } from './workspace-storage';
 import { copyDefaultProject, DEFAULT_DRUM_SETTINGS, DEFAULT_PROJECT, DEFAULT_TRACKS } from './project-defaults';
 import { projectLoadIssues } from './project-load-diagnostics';
 import { UiPreferencesService } from '../ui/ui-preferences.service';
 import { isScaleMode } from '../music/scales';
 import { followManualPhraseMode } from '../music/manual-phrase-mode';
 import { normalizeVolumePercent, validVolumePercent } from '../audio/mix-values';
+import { validInstrumentToneValue, type InstrumentToneKey } from '../audio/instrument-tone';
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { historyContent, preserveAudition, projectDiff } from './project-history';
-import { getDiatonicChords, progressionChords, validProgressionChords, type ProgressionChord } from '../music/harmony';
+import { BASE_KEY, getDiatonicChords, progressionChords, validProgressionChords, type ProgressionChord } from '../music/harmony';
 import { generateTrackPresence } from '../music/arrangement-generator';
 import type { ArpeggioSettings, BassSettings, ChordSettings, DrumSettings, PartSettingsPatch, MelodySettings, MelodyGlobalSettings } from '../music/part-settings.model';
 import { type ArrangedPart, ARRANGED_PARTS } from '../music/part-role';
 import type { ArrangementSection, SectionType, SectionMusicalContext } from './arrangement.model';
-import type { CompositionTrack, MixChannelSettings } from './track.model';
+import { clearInstrumentTone, type CompositionTrack, type MixChannelSettings } from './track.model';
 import type { PhraseNote } from '../music/phrase-note';
 import type { PartSettingsScope, LocalPartSettingsScope, PartWorkflowResult } from './part-settings-scope';
 import type { InstrumentGenerationPolicy, ArpeggioGenerationPolicy, TrackGenerationPolicyPatch } from '../music/generation-policy.model';
 import type { CompositionProject } from './project.model';
 import { SectionTypeSettingsService } from './section-type-settings.service';
-import { copyPartSettings, decodePartPatch, resolvePartTrack, settingsValues, partPatchesEqual, partValuesEqual, type PartSettingValue, PART_CONTROLS, MANUAL_PARAMETER_TARGETS } from '../music/part-settings';
+import { copyPartSettings, decodePartPatch, resolvePartTrack, sectionTrackSettingsDifferences, settingsValues, partPatchesEqual, partValuesEqual, type PartSettingValue, PART_CONTROLS, MANUAL_PARAMETER_TARGETS } from '../music/part-settings';
 import { JavaRandom } from '../music/java-random';
 import { DRUM_HIT_MULTIPLIERS, multiplyDrumHits } from '../music/drum-hit-multiplier';
 import { chooseMelodyTargets, forceMelodyOutline } from '../music/melody-targets';
@@ -53,8 +60,6 @@ import { baseGenerationHarmony } from '../music/project-harmony';
 import { layOutTrackPhrase, phraseForTrack, resolvedTrackPhrase } from '../music/phrase';
 
 const STORAGE_KEY = 'vibecomposer.project.v12';
-const LEGACY_STORAGE_KEY = 'vibecomposer.project.v11';
-const TABS_STORAGE_KEY = 'vibecomposer.project-tabs.v1';
 interface ProjectTab {
   readonly id: string;
   readonly project: CompositionProject;
@@ -62,29 +67,50 @@ interface ProjectTab {
   readonly future: readonly CompositionProject[];
   readonly automaticSeed: boolean;
 }
+interface SessionRecovery {
+  readonly tabId: string;
+  readonly automaticSeed: boolean;
+  readonly workspaceRevision: string | null;
+  readonly pendingWorkspaceRevisions?: readonly string[];
+}
 const MAX_HISTORY = 100;
 const COMPACT_HISTORY_WINDOW_MS = 1000;
 
 @Injectable({ providedIn: 'root' })
 export class ProjectService {
   private readonly sectionTypeSettings = inject(SectionTypeSettingsService);
+  private readonly workspaceStorage = inject(WorkspaceStorage);
+  private restoredSession = false;
+  private sessionRecovery?: SessionRecovery;
+  private workspaceRevision: string | null = null;
+  private readonly pendingWorkspaceRevisions = new Set<string>();
+  private latestWorkspaceRevision?: string;
+  private latestWrite?: Promise<void>;
+  /** Captured before the initial workspace is persisted; hosted defaults must not replace restored work. */
+  readonly hasSavedWorkspace: boolean;
   private readonly state = signal<CompositionProject>(this.loadProject());
   private readonly past: CompositionProject[] = [];
   private readonly future: CompositionProject[] = [];
-  private readonly undoAvailable = signal(false);
-  private readonly redoAvailable = signal(false);
+  private readonly phraseHistoryBoundary = signal<{ pastLength: number; futureLength: number } | null>(null);
   private readonly uiPreferences = inject(UiPreferencesService);
   private lastControlEdit: { key: string; time: number } | null = null;
   private readonly historyRevision = signal(0);
 
   readonly project = this.state.asReadonly();
+  readonly projectWithoutVolumeChanges = computed(this.project, { equal: sameProjectExceptVolume });
   private readonly generationFailure = signal<string | null>(null);
   readonly generationError = this.generationFailure.asReadonly();
   dismissGenerationError(): void { this.generationFailure.set(null); }
+  private readonly persistenceFailure = signal<string | null>(null);
+  readonly persistenceError = this.persistenceFailure.asReadonly();
   private readonly automaticSeed = signal(BigInt(this.state().seed) === 0n);
   readonly seedInput = computed(() => this.automaticSeed() ? '0' : this.project().seed);
-  readonly canUndo = this.undoAvailable.asReadonly();
-  readonly canRedo = this.redoAvailable.asReadonly();
+  readonly phraseHistoryActive = computed(() => this.phraseHistoryBoundary() !== null);
+  readonly canUndo = computed(() => this.historyPosition() > (this.phraseHistoryBoundary()?.pastLength ?? 0));
+  readonly canRedo = computed(() => {
+    this.historyRevision();
+    return this.future.length > (this.phraseHistoryBoundary()?.futureLength ?? 0);
+  });
   readonly compactHistory = this.uiPreferences.compactHistory;
   readonly historyPosition = computed(() => { this.historyRevision(); return this.past.length; });
   readonly historyEntries = computed(() => {
@@ -100,10 +126,13 @@ export class ProjectService {
   readonly projectActivation = signal(0);
   readonly openProjects = computed(() => this.tabs().map(tab => ({ id: tab.id,
     name: tab.id === this.activeProjectTabId() ? this.project().name : tab.project.name })));
-  private readonly persistence = new ProjectPersistence(() => this.writeWorkspace());
+  private readonly persistence = new ProjectPersistence(() => { this.latestWrite = this.writeWorkspace(); });
 
   /** Flush before an explicit host shutdown; browser lifecycle events also flush pending saves. */
-  flushPersistence(): void { this.persistence.flush(); }
+  flushPersistence(): Promise<void> {
+    this.persistence.flush();
+    return this.latestWrite ?? Promise.resolve();
+  }
 
   ngOnDestroy(): void { this.persistence.destroy(); }
 
@@ -111,26 +140,36 @@ export class ProjectService {
     const restored: ProjectTab[] = [];
     let active = '';
     try {
-      const raw = globalThis.localStorage?.getItem(TABS_STORAGE_KEY);
-      if (raw) {
-        const data = JSON.parse(raw);
-        if (Array.isArray(data.tabs)) {
-          const decode = (value: unknown) => decodeProject(value, this.sectionTypeSettings.chances(), Math.random);
-          for (const tab of data.tabs) {
-            if (!tab || typeof tab !== 'object') continue;
-            const project = decode(tab.project);
-            const past = Array.isArray(tab.past) ? tab.past.slice(-MAX_HISTORY).map(decode) : [];
-            const future = Array.isArray(tab.future) ? tab.future.slice(-MAX_HISTORY).map(decode) : [];
-            if (typeof tab.id === 'string' && project && past.every(Boolean) && future.every(Boolean)
-                && !restored.some(item => item.id === tab.id)) {
-              restored.push({ id: tab.id, project, past: past as CompositionProject[], future: future as CompositionProject[],
-                automaticSeed: tab.automaticSeed === true });
-            }
+      const data = this.workspaceStorage.takeInitialWorkspace() as { tabs?: unknown; revision?: unknown; activeId?: unknown } | null;
+      if (Array.isArray(data?.tabs)) {
+        this.workspaceRevision = typeof data.revision === 'string' ? data.revision : null;
+        const decode = (value: unknown) => decodeProject(value, this.sectionTypeSettings.chances(), Math.random);
+        for (const tab of data.tabs) {
+          if (!tab || typeof tab !== 'object') continue;
+          const project = decode(tab.project);
+          const past = Array.isArray(tab.past) ? tab.past.slice(-MAX_HISTORY).map(decode) : [];
+          const future = Array.isArray(tab.future) ? tab.future.slice(-MAX_HISTORY).map(decode) : [];
+          if (typeof tab.id === 'string' && project && past.every(Boolean) && future.every(Boolean)
+              && !restored.some(item => item.id === tab.id)) {
+            restored.push({ id: tab.id, project, past: past as CompositionProject[], future: future as CompositionProject[],
+              automaticSeed: tab.automaticSeed === true });
           }
-          active = data.activeId;
         }
+        active = typeof data.activeId === 'string' ? data.activeId : '';
       }
     } catch { /* Keep the session project when workspace storage is unavailable. */ }
+    this.hasSavedWorkspace = restored.length > 0 || this.restoredSession;
+    const recovery = this.sessionRecovery;
+    // A newer successful workspace write supersedes a session recovery copy.
+    if (recovery && (!restored.length || recovery.workspaceRevision === this.workspaceRevision
+      || (this.workspaceRevision !== null && recovery.pendingWorkspaceRevisions?.includes(this.workspaceRevision)))) {
+      const recovered: ProjectTab = { id: recovery.tabId, project: this.state(), past: [], future: [],
+        automaticSeed: recovery.automaticSeed };
+      const index = restored.findIndex(tab => tab.id === recovery.tabId);
+      if (index < 0) restored.push(recovered);
+      else restored[index] = recovered;
+      active = recovery.tabId;
+    }
     if (!restored.length) restored.push(this.snapshotTab(globalThis.crypto.randomUUID()));
     this.tabs.set(restored);
     this.activateTab(restored.find(tab => tab.id === active) ?? restored[0]);
@@ -141,6 +180,7 @@ export class ProjectService {
   }
 
   private activateTab(tab: ProjectTab): void {
+    this.endPhraseHistory();
     this.projectActivation.update(revision => revision + 1);
     this.activeProjectTabId.set(tab.id);
     this.past.splice(0, this.past.length, ...tab.past);
@@ -149,7 +189,7 @@ export class ProjectService {
     this.automaticSeed.set(tab.automaticSeed);
     this.generationFailure.set(null);
     this.state.set(tab.project);
-    this.refreshHistoryAvailability();
+    this.refreshHistory();
     this.persist();
   }
 
@@ -167,6 +207,14 @@ export class ProjectService {
     const now = new Date();
     const time = `${String(now.getHours()).padStart(2, '0')}_${String(now.getMinutes()).padStart(2, '0')}`;
     this.copyProjectTab(this.activeProjectTabId(), time);
+  }
+
+  newEmptyProjectTab(): void {
+    const project = copyDefaultProject(this.sectionTypeSettings.chances(), Math.random);
+    const tab: ProjectTab = { id: globalThis.crypto.randomUUID(), project,
+      past: [], future: [], automaticSeed: BigInt(project.seed) === 0n };
+    this.tabs.update(tabs => [...tabs, tab]);
+    this.activateTab(tab);
   }
 
   private copyProjectTab(id: string, suffix: string): void {
@@ -204,7 +252,7 @@ export class ProjectService {
   }
 
   goToHistory(index: number): void {
-    if (!Number.isInteger(index) || index < 0 || index > this.past.length + this.future.length) return;
+    if (this.phraseHistoryActive() || !Number.isInteger(index) || index < 0 || index > this.past.length + this.future.length) return;
     const current = this.state();
     const states = [...this.past, current, ...[...this.future].reverse()];
     const next = preserveAudition(states[index], current);
@@ -213,7 +261,7 @@ export class ProjectService {
     this.lastControlEdit = null;
     this.state.set(next);
     this.persist();
-    this.refreshHistoryAvailability();
+    this.refreshHistory();
   }
 
   toggleCompactHistory(): void {
@@ -257,7 +305,7 @@ export class ProjectService {
     const next = { ...current, arrangement: current.arrangement.map(change) };
     if (!isProject(next, this.sectionTypeSettings.chances(), Math.random)) return 'invalid';
     if (JSON.stringify(current) === JSON.stringify(next)) return 'unchanged';
-    this.commit(followHarmonyMode(current, next, this.uiPreferences.harmonyFollowsMode()));
+    this.commit(this.followMode(current, next));
     return 'changed';
   }
 
@@ -265,7 +313,7 @@ export class ProjectService {
     const current = this.state(), section = current.arrangement.find(item => item.id === sectionId);
     if (!section || !patch || typeof patch !== 'object' || Array.isArray(patch)) return 'invalid';
     const context = { ...section.context } as Record<string, unknown>;
-    const keys = ['velocityPercent','tempoBpm','swingPercent','key','scale','keyChange','keyChangeType','beatDurationMultiplier'];
+    const keys = ['velocityPercent','tempoBpm','swingPercent','scale','keyChange','keyChangeType','beatDurationMultiplier'];
     for (const [key, value] of Object.entries(patch)) {
       if (!keys.includes(key)) return 'invalid';
       if (value === null) delete context[key]; else context[key] = value;
@@ -285,7 +333,7 @@ export class ProjectService {
     const copied = { ...next, context: next.context ? { ...next.context } : undefined,
       chordDegrees: next.chordDegrees ? [...next.chordDegrees] : undefined,
       customChords: next.customChords?.map(chord => chord ? { ...chord } : null), customDurations: next.customDurations ? [...next.customDurations] : undefined };
-    this.commit(followHarmonyMode(current, { ...current, arrangement: current.arrangement.map(item => item.id === sectionId ? copied : item) }, this.uiPreferences.harmonyFollowsMode()));
+    this.commit(this.followMode(current, { ...current, arrangement: current.arrangement.map(item => item.id === sectionId ? copied : item) }));
     return 'changed';
   }
 
@@ -296,7 +344,7 @@ export class ProjectService {
     const count = section.customDurations?.length ?? degrees.length;
     if (!Number.isInteger(index) || index < 0 || index >= count) return;
     const contextual = sectionProject(project, section), harmony = baseGenerationHarmony(project, section);
-    const displayed = progressionChords(contextual.key, contextual.scale, harmony.degrees, harmony.customChords);
+    const displayed = progressionChords(BASE_KEY, contextual.scale, harmony.degrees, harmony.customChords);
     const custom = Array.from({ length: count }, (_, i) => i === index ? chord : displayed[i]);
     this.setSectionMusicalState(sectionId, { chordDegrees: Array.from({ length: count }, (_, i) => degrees[i % degrees.length]), customChords: custom });
   }
@@ -307,7 +355,7 @@ export class ProjectService {
     const base = sectionDegrees(project, section), count = section.customDurations?.length ?? base.length;
     const degrees = Array.from({ length: count }, (_, i) => base[i % base.length]);
     const contextual = sectionProject(project, section), harmony = baseGenerationHarmony(project, section);
-    const chords: (ProgressionChord | null)[] = progressionChords(contextual.key, contextual.scale, harmony.degrees, harmony.customChords);
+    const chords: (ProgressionChord | null)[] = progressionChords(BASE_KEY, contextual.scale, harmony.degrees, harmony.customChords);
     const durations = section.customDurations ? [...section.customDurations] : undefined;
     if (action === 'add') { if (count >= 32) return; degrees.push(1); chords.push(null); durations?.push(4); }
     else {
@@ -321,9 +369,11 @@ export class ProjectService {
   }
 
   /** Only single-control edits can join a burst; scope and field identify the control. */
-  private controlHistoryKey(target: readonly string[], patch: object): string | undefined {
+  private controlHistoryKey(target: readonly string[], patch: object, compactAs?: string): string | undefined {
+    if (compactAs !== undefined) return JSON.stringify([...target, compactAs]);
     const keys = Object.keys(patch);
-    return keys.length === 1 ? JSON.stringify([...target, keys[0]]) : undefined;
+    // Each velocity stroke is a complete grid edit with its own undo step.
+    return keys.length === 1 && keys[0] !== 'customVelocities' ? JSON.stringify([...target, keys[0]]) : undefined;
   }
 
   exportProjectJson(): string {
@@ -385,6 +435,13 @@ export class ProjectService {
     this.commit({ ...current, tracks: current.tracks.map(item => item.id === trackId ? { ...item, instrumentLocked: locked } : item) });
   }
 
+  setDrumPanAutomatic(trackId: string, automatic: boolean): void {
+    const current = this.state(), drumPan = automatic ? 'auto' : 'fixed';
+    const tracks = current.tracks.map(track => track.id === trackId && track.role === 'drums' && track.drumPan !== drumPan
+      ? { ...track, drumPan } as const : track);
+    if (tracks.some((track, index) => track !== current.tracks[index])) this.commit({ ...current, tracks });
+  }
+
   updateInstrumentPolicy(role: ArrangedPart, patch: Partial<InstrumentGenerationPolicy>): PartWorkflowResult {
     if (!ARRANGED_PARTS.includes(role)) return 'invalid';
     const current = this.state(), previous = current.instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role];
@@ -398,18 +455,27 @@ export class ProjectService {
   /** Explicit instrument-only action ignores permission, but respects both locks. */
   rerollRoleInstruments(role: ArrangedPart, trackId?: string): PartWorkflowResult {
     if (!ARRANGED_PARTS.includes(role)) return 'invalid';
-    const current = this.state(), count = current.trackRerollCounts?.[role] ?? 0;
+    const current = this.state();
+    const candidate = this.buildInstrumentReroll(current, role, trackId);
+    return candidate ? candidate === current ? 'unchanged' : this.commitPartWorkflow(candidate) : 'invalid';
+  }
+
+  private buildInstrumentReroll(current: CompositionProject, role: ArrangedPart, trackId?: string): CompositionProject | undefined {
+    const count = current.trackRerollCounts?.[role] ?? 0;
     const sources = current.tracks.filter(track => track.role === role && !track.rerollLocked && !track.instrumentLocked
       && (trackId === undefined || track.id === trackId));
-    if (!sources.length) return 'unchanged';
-    if (count >= 2147483647) return 'invalid';
+    if (!sources.length) return current;
+    if (count >= 2147483647) return undefined;
+    if (role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit') {
+      return this.buildDrumKitReroll(current, sources, count, { instrumentsOnly: true, forceInstruments: true });
+    }
     const targets = rerollInstruments(this.trackRerollSeed(current, role, count), role,
       current.instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role], sources, true,
       { reservedPitches: projectDrumPitches(current, sources.map(track => track.id)), remaining: current.tracks.filter(track => track.role === 'drums' && !sources.includes(track)).map(track => track.generatorSettings as DrumSettings) });
-    if (targets.every((track, index) => track === sources[index])) return 'unchanged';
+    if (targets.every((track, index) => track === sources[index])) return current;
     const replacements = new Map(targets.map(track => [track.id, track]));
-    return this.commitPartWorkflow({ ...current, tracks: current.tracks.map(track => replacements.get(track.id) ?? track),
-      trackRerollCounts: { ...current.trackRerollCounts, [role]: count + 1 } });
+    return { ...current, tracks: current.tracks.map(track => replacements.get(track.id) ?? track),
+      trackRerollCounts: { ...current.trackRerollCounts, [role]: count + 1 } };
   }
 
   /** Reroll existing global track bases. Local overrides, identity and saved manual notes remain owned. */
@@ -434,6 +500,7 @@ export class ProjectService {
         trackPresence: Object.fromEntries(Object.entries(section.trackPresence).filter(([id]) => !removed.has(id))),
         ...(section.generatedTrackIds ? { generatedTrackIds: section.generatedTrackIds.filter(id => !removed.has(id)) } : {}),
         ...(section.trackPhrases !== undefined ? { trackPhrases: Object.fromEntries(Object.entries(section.trackPhrases).filter(([id]) => !removed.has(id))) } : {}),
+        ...(section.trackGlides !== undefined ? { trackGlides: Object.fromEntries(Object.entries(section.trackGlides).filter(([id]) => !removed.has(id))) } : {}),
         ...(section.trackPartOverrides !== undefined ? { trackPartOverrides: Object.fromEntries(
           Object.entries(section.trackPartOverrides).filter(([id]) => !removed.has(id))) } : {}),
       })) }));
@@ -454,13 +521,25 @@ export class ProjectService {
         .map(track => Number(track.id.match(/(\d+)$/)?.[1] ?? 0))) + 1;
       const id = `track-${role}-${number}`;
       const track = { ...source, id, name: `${role[0].toUpperCase()}${number}`,
-        midiChannel: role === 'drums' ? 10 : this.nextAvailableChannel(tracks),
+        midiChannel: assignTrackMidiChannel(role, tracks),
         generatorSettings: copyPartSettings(source.generatorSettings),
-        mix: { ...source.mix, muted: false, solo: false }, rerollLocked: false, instrumentLocked: false, editedPhrase: undefined, phraseEdits: undefined } as CompositionTrack;
+        mix: { ...source.mix, muted: false, solo: false }, rerollLocked: false, instrumentLocked: false, editedPhrase: undefined, phraseEdits: undefined,
+        phraseGlides: undefined,
+        ...(role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit' ? {
+          drumPan: undefined, parameterLocks: undefined, mix: { ...source.mix, muted: false, solo: false, panPercent: 0 },
+        } : {}) } as CompositionTrack;
       created.push(track); tracks.push(track);
     }
     const policy = current.trackGenerationPolicies?.[role] ?? DEFAULT_TRACK_POLICIES[role];
     const seed = this.trackRerollSeed(current, role, count);
+    const presenceRandom = new JavaRandom(BigInt.asIntN(64, seed ^ 0x50524553454e4345n));
+    const arrangement = current.arrangement.map(section => ({ ...section, trackPresence: { ...section.trackPresence,
+      ...generateTrackPresence(created, this.sectionTypeSettings.chances()[section.type], () => presenceRandom.nextDouble()) } }));
+    if (role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit') {
+      const staged = { ...current, tracks, arrangement };
+      const candidate = this.buildDrumKitReroll(staged, created, count);
+      return this.commitPartWorkflow({ ...candidate, trackRerollCounts: { ...current.trackRerollCounts, drums: count + 1 } });
+    }
     const members = tracks.filter(track => track.role === role);
     const drumContext = { onlyAdd: true, totalTracks: members.length, reservedPitches: projectDrumPitches(current),
       remaining: current.tracks.filter(track => track.role === 'drums').map(track => track.generatorSettings as DrumSettings) };
@@ -468,10 +547,8 @@ export class ProjectService {
     const settings = rerollRoleSettings(seed, role, policy, instrumentTracks, created.map(track => members.indexOf(track) + 1), drumContext);
     const generated = instrumentTracks.map((track, index) => ({ ...track, generatorSettings: settings[index] } as CompositionTrack));
     const replacements = new Map(generated.map(track => [track.id, track]));
-    const presenceRandom = new JavaRandom(BigInt.asIntN(64, seed ^ 0x50524553454e4345n));
     return this.commitPartWorkflow({ ...current, tracks: tracks.map(track => replacements.get(track.id) ?? track),
-      arrangement: current.arrangement.map(section => ({ ...section, trackPresence: { ...section.trackPresence,
-        ...generateTrackPresence(generated, this.sectionTypeSettings.chances()[section.type], () => presenceRandom.nextDouble()) } })),
+      arrangement,
       trackRerollCounts: { ...current.trackRerollCounts, [role]: count + 1 } });
   }
 
@@ -503,7 +580,7 @@ export class ProjectService {
           const seed = ((settings.patternSeed || Number(BigInt.asIntN(32, BigInt(current.seed)))) + order) | 0;
           if (melodyPolicy.patternsOnCompose ?? true) Object.assign(settings, { melodyPatternOffsets: chooseMelodyPattern(seed) });
           if (melodyPolicy.targetsOnCompose ?? true) Object.assign(settings, { chordNoteChoices: chooseMelodyTargets(seed, current.progression,
-            current.melodyGlobal, current.key, current.scale, current.progressionChords, { ...track.generatorSettings, patternSeed: settings.patternSeed }) });
+            current.melodyGlobal, BASE_KEY, current.scale, current.progressionChords, { ...track.generatorSettings, patternSeed: settings.patternSeed }) });
         }
         return { ...track, generatorSettings: settings } as CompositionTrack;
       });
@@ -518,6 +595,21 @@ export class ProjectService {
       this.generationFailure.set(error instanceof Error ? error.message : 'The requested music could not be generated.');
       return 'invalid';
     }
+  }
+
+  rerollAllTracks(instrumentsOnly = false, overrideRoleToggles = false): PartWorkflowResult {
+    const current = this.state();
+    let next = current;
+    for (const role of ARRANGED_PARTS) {
+      const enabled = instrumentsOnly
+        ? (current.instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role]).randomize
+        : (current.trackGenerationPolicies?.[role] ?? DEFAULT_TRACK_POLICIES[role]).onCompose;
+      if (!overrideRoleToggles && !enabled) continue;
+      const candidate = instrumentsOnly ? this.buildInstrumentReroll(next, role) : this.buildRoleReroll(next, role, undefined, overrideRoleToggles);
+      if (!candidate) return 'invalid';
+      next = candidate;
+    }
+    return next === current ? 'unchanged' : this.commitPartWorkflow(next);
   }
 
   rerollRoleTracks(role: ArrangedPart, trackId?: string): PartWorkflowResult {
@@ -560,6 +652,22 @@ export class ProjectService {
         if (!sources.length) continue;
         const count = counts[role] ?? 0;
         if (count >= 2147483647) return 'invalid';
+        if (role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit') {
+          const policy = current.trackGenerationPolicies?.drums ?? DEFAULT_TRACK_POLICIES.drums;
+          const plans = this.planDrumKit(current, sources, count, { sectionId: section.id });
+          let changed = false;
+          for (const track of plans) {
+            const base = current.tracks.find(item => item.id === track.id);
+            if (base?.role !== 'drums' || base === track || !sources.some(source => source.id === track.id)) continue;
+            const patch = drumKitSectionPatch(current, section, base, track.generatorSettings, policy);
+            if (partPatchesEqual(patch, trackPartOverrides[track.id] ?? {})) continue;
+            if (Object.keys(patch).length) trackPartOverrides[track.id] = patch;
+            else delete trackPartOverrides[track.id];
+            changed = true;
+          }
+          if (changed) counts.drums = count + 1;
+          continue;
+        }
         const roleTracks = current.tracks.filter(track => track.role === role);
         const drumContext = { totalTracks: roleTracks.length, reservedPitches: projectDrumPitches(current, sources.map(track => track.id)),
           remaining: roleTracks.filter(track => !sources.some(source => source.id === track.id))
@@ -569,11 +677,7 @@ export class ProjectService {
           sources.map(track => roleTracks.findIndex(item => item.id === track.id) + 1), drumContext);
         sources.forEach((track, index) => {
           const base = current.tracks.find(item => item.id === track.id)!;
-          const inherited = settingsValues(resolvePartTrack(base, { ...section, trackPartOverrides: undefined },
-            current.melodyGlobal).generatorSettings, role);
-          // Keep unchanged controls inheriting instead of freezing the entire rerolled snapshot.
-          const patch = copyPartSettings(Object.fromEntries(Object.entries(settingsValues(settings[index], role))
-            .filter(([field, value]) => !partValuesEqual(value, inherited[field]))) as PartSettingsPatch);
+          const patch = sectionTrackSettingsDifferences(base, section, settings[index], current.melodyGlobal);
           if (Object.keys(patch).length) trackPartOverrides[track.id] = patch;
           else delete trackPartOverrides[track.id];
         });
@@ -592,23 +696,41 @@ export class ProjectService {
       arrangement: current.arrangement.map(item => item === section ? nextSection : item) });
   }
 
-  private buildRoleReroll(current: CompositionProject, role: ArrangedPart, trackId?: string): CompositionProject | undefined {
+  private buildRoleReroll(current: CompositionProject, role: ArrangedPart, trackId?: string, forceInstruments = false): CompositionProject | undefined {
     const roleTracks = current.tracks.filter(track => track.role === role);
     const sources = roleTracks.filter(track => !track.rerollLocked && (trackId === undefined || track.id === trackId));
     if (!sources.length) return current;
     const policy = current.trackGenerationPolicies?.[role] ?? DEFAULT_TRACK_POLICIES[role];
     const count = current.trackRerollCounts?.[role] ?? 0;
     if (count >= 2147483647) return undefined;
+    if (role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit') {
+      return this.buildDrumKitReroll(current, sources, count, { forceInstruments });
+    }
     const seed = this.trackRerollSeed(current, role, count);
     const drumContext = { totalTracks: roleTracks.length, reservedPitches: projectDrumPitches(current, sources.map(track => track.id)),
       remaining: roleTracks.filter(track => !sources.includes(track)).map(track => track.generatorSettings as DrumSettings) };
-    const instrumentTracks = rerollInstruments(seed, role, current.instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role], sources, false, drumContext);
+    const instrumentTracks = rerollInstruments(seed, role, current.instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role], sources, forceInstruments, drumContext);
     const settings = rerollRoleSettings(seed, role, policy, instrumentTracks, sources.map(track => roleTracks.indexOf(track) + 1), drumContext);
     if (sources.every((track, index) => track === instrumentTracks[index] && partPatchesEqual(track.generatorSettings, settings[index]))) return current;
     const replacements = new Map(instrumentTracks.map((track, index) => [track.id, this.preserveParameterLocks(sources[index], { ...track, generatorSettings: settings[index] } as CompositionTrack)]));
     const next = { ...current, tracks: current.tracks.map(track => replacements.get(track.id) ?? track),
       trackRerollCounts: { ...current.trackRerollCounts, [role]: count + 1 } };
     return next;
+  }
+
+  private planDrumKit(project: CompositionProject, sources: readonly CompositionTrack[], count: number,
+    scope?: DrumKitRerollScope) {
+    return rerollDrumKit(project, sources.map(track => track.id), this.trackRerollSeed(project, 'drums', count),
+      project.trackGenerationPolicies?.drums ?? DEFAULT_TRACK_POLICIES.drums,
+      project.instrumentGenerationPolicies?.drums ?? DEFAULT_INSTRUMENT_POLICIES.drums, scope);
+  }
+
+  private buildDrumKitReroll(project: CompositionProject, sources: readonly CompositionTrack[], count: number,
+    scope?: DrumKitRerollScope): CompositionProject {
+    const planned = new Map(this.planDrumKit(project, sources, count, scope).map(track => [track.id, track]));
+    const tracks = project.tracks.map(track => planned.get(track.id) ?? track);
+    return tracks.every((track, index) => track === project.tracks[index]) ? project
+      : { ...project, tracks, trackRerollCounts: { ...project.trackRerollCounts, drums: count + 1 } };
   }
 
   /** Explicit Compose only. Live reload, playback and ordinary edits never run policies. */
@@ -637,7 +759,7 @@ export class ProjectService {
       tempoBpm: current.randomizeTempoOnCompose === false ? current.tempoBpm : tempo };
     if (current.randomizeHarmonyOnCompose !== false) {
       // Harmony owns its seeded stream; toggling it never shifts other random draws.
-      const generated = generateHarmony(BigInt(seed), current.progression.length, next.key, next.scale,
+      const generated = generateHarmony(BigInt(seed), current.progression.length, BASE_KEY, next.scale,
         next.harmonySettings, next.melodyGlobal);
       next = { ...next, progression: generated.degrees, progressionChords: generated.chords };
     }
@@ -646,8 +768,12 @@ export class ProjectService {
       next = { ...next, tracks: next.tracks.map((track, index) => track.role === 'melody' && !track.rerollLocked && !hasManualPhrase(track)
         ? { ...track, generatorSettings: { ...track.generatorSettings, ...contextualRange(BigInt(seed) + BigInt(index)) } } : track) };
     }
+    const composeKit = this.uiPreferences.drumRerollMode() === 'kit'
+      && (current.trackGenerationPolicies?.drums ?? DEFAULT_TRACK_POLICIES.drums).onCompose !== false
+      && current.tracks.some(track => track.role === 'drums' && !track.rerollLocked);
     for (const role of ARRANGED_PARTS) {
       if ((current.trackGenerationPolicies?.[role] ?? DEFAULT_TRACK_POLICIES[role]).onCompose === false) continue;
+      if (role === 'drums' && composeKit) continue;
       const candidate = this.buildRoleReroll(next, role);
       if (!candidate) return 'invalid';
       next = candidate;
@@ -665,7 +791,7 @@ export class ProjectService {
         const patternSeed = ((settings.patternSeed || Number(BigInt.asIntN(32, BigInt(next.seed)))) + order) | 0;
         if (policy.patternsOnCompose ?? true) settings.melodyPatternOffsets = chooseMelodyPattern(patternSeed);
         if (policy.targetsOnCompose ?? true) settings.chordNoteChoices = chooseMelodyTargets(patternSeed, next.progression, next.melodyGlobal,
-          next.key, next.scale, next.progressionChords, settings);
+          BASE_KEY, next.scale, next.progressionChords, settings);
         if (partPatchesEqual(track.generatorSettings, settings)) return track;
         return { ...track, generatorSettings: settings };
       });
@@ -689,11 +815,20 @@ export class ProjectService {
       if (next.arrangementManual) {
         next = arrangementCommands.randomizeArrangementPresence(next, undefined,
           this.sectionTypeSettings.chances(), () => random.nextDouble())!;
-        if (this.uiPreferences.generateArrangementVariations()) next = arrangementCommands.randomizeArrangementVariations(next,
+        if (!composeKit && this.uiPreferences.generateArrangementVariations()) next = arrangementCommands.randomizeArrangementVariations(next,
           BigInt(next.seed), undefined, next.arrangementVariationPolicy ?? DEFAULT_VARIATION_POLICY, this.uiPreferences.variationRerolls())!;
       } else next = arrangementCommands.randomizeArrangement(next, this.sectionTypeSettings.chances(), BigInt(next.seed),
-        this.uiPreferences.generateArrangementVariations(), this.uiPreferences.variationRerolls());
+        !composeKit && this.uiPreferences.generateArrangementVariations(), this.uiPreferences.variationRerolls());
       next = arrangementCommands.randomizeArrangementBeatDuration(next, BigInt(next.seed));
+    }
+    if (composeKit) {
+      const candidate = this.buildRoleReroll(next, 'drums');
+      if (!candidate) return 'invalid';
+      next = candidate;
+      if (next.randomizeArrangementOnCompose && this.uiPreferences.generateArrangementVariations()) {
+        next = arrangementCommands.randomizeArrangementVariations(next, BigInt(next.seed), undefined,
+          next.arrangementVariationPolicy ?? DEFAULT_VARIATION_POLICY, this.uiPreferences.variationRerolls())!;
+      }
     }
     next = { ...next, tracks: next.tracks.map(track => {
       const source = current.tracks.find(source => source.id === track.id);
@@ -710,15 +845,15 @@ export class ProjectService {
     return this.commitPartWorkflow(next);
   }
 
-  updatePartSettings(scope: PartSettingsScope, patch: PartSettingsPatch): void {
+  updatePartSettings(scope: PartSettingsScope, patch: PartSettingsPatch, compactAs?: string): void {
     const current = this.state();
     const track = 'trackId' in scope ? current.tracks.find((candidate) => candidate.id === scope.trackId) : undefined;
     const role = 'role' in scope ? scope.role : track?.role;
     if (!role || !ARRANGED_PARTS.includes(role)) return;
     const decoded = decodePartPatch(role, patch, true);
     if (!decoded) return;
-    if (scope.kind === 'global-role') { this.updateRoleGeneratorSettings(role, decoded); return; }
-    if (scope.kind === 'global-track') { this.updateTrackGeneratorSettings(scope.trackId, decoded); return; }
+    if (scope.kind === 'global-role') { this.updateRoleGeneratorSettings(role, decoded, compactAs); return; }
+    if (scope.kind === 'global-track') { this.updateTrackGeneratorSettings(scope.trackId, decoded, compactAs); return; }
     const arrangement = current.arrangement.map((section) => {
       if (section.id !== scope.sectionId) return section;
       const key = scope.kind === 'section-role' ? role : scope.trackId;
@@ -759,7 +894,7 @@ export class ProjectService {
         : { ...section, trackPartOverrides: map };
     });
     this.commit({ ...current, arrangement }, this.controlHistoryKey(
-      ['part', scope.kind, scope.sectionId, scope.kind === 'section-role' ? scope.role : scope.trackId], decoded));
+      ['part', scope.kind, scope.sectionId, scope.kind === 'section-role' ? scope.role : scope.trackId], decoded, compactAs));
   }
 
   resetPartSettings(scope: PartSettingsScope, field?: string | readonly string[]): void {
@@ -941,7 +1076,7 @@ export class ProjectService {
     return before === this.state() ? 'unchanged' : 'changed';
   }
 
-  importProjectJson(json: string): boolean {
+  importProjectJson(json: string, destination: 'preference' | 'new-tab' | 'replace' = 'preference'): boolean {
     let value: unknown;
     try {
       value = JSON.parse(json);
@@ -955,14 +1090,23 @@ export class ProjectService {
         phraseForTrack(project, track);
         resolvedTrackPhrase(project, track);
       }
-      const tab: ProjectTab = { id: this.uiPreferences.replaceCurrentProjectTab()
+      const replace = destination === 'replace' || (destination === 'preference' && this.uiPreferences.replaceCurrentProjectTab());
+      const tab: ProjectTab = { id: replace
         ? this.activeProjectTabId() : globalThis.crypto.randomUUID(), project, past: [], future: [], automaticSeed: BigInt(project.seed) === 0n };
-      if (!this.uiPreferences.replaceCurrentProjectTab()) this.tabs.update(tabs => [...tabs, tab]);
+      if (!replace) this.tabs.update(tabs => [...tabs, tab]);
       this.activateTab(tab);
       return true;
     } catch (error) {
       console.warn('Could not load project from imported JSON.', error);
       return false;
+    }
+  }
+
+  setSoundbankName(soundbankName: string): void {
+    const current = this.state();
+    if (soundbankName !== (current.soundbankName ?? 'synth')) {
+      const tracks = current.tracks.some(track => track.instrumentTone) ? current.tracks.map(clearInstrumentTone) : current.tracks;
+      this.publishHistoryEdit(current, { ...current, soundbankName, tracks });
     }
   }
 
@@ -976,8 +1120,9 @@ export class ProjectService {
     return String(values[0] || 1);
   }
 
-  updateSettings(patch: Partial<Pick<CompositionProject, 'humanization' | 'midiPadding' | 'name' | 'key' | 'scale' | 'transposeSemitones' | 'tempoBpm' | 'seed' | 'randomizeTempoOnCompose' | 'randomizeHarmonyOnCompose' | 'randomizeTransposeOnCompose' | 'randomizeArrangementOnCompose' | 'arrangementPreview' | 'arrangementManual' | 'arrangementVariationPolicy'>>): void {
+  updateSettings(patch: Partial<Pick<CompositionProject, 'masterVolumePercent' | 'humanization' | 'midiPadding' | 'name' | 'scale' | 'transposeSemitones' | 'tempoBpm' | 'seed' | 'randomizeTempoOnCompose' | 'randomizeHarmonyOnCompose' | 'randomizeTransposeOnCompose' | 'randomizeArrangementOnCompose' | 'arrangementPreview' | 'arrangementManual' | 'arrangementVariationPolicy'>>): void {
     if (patch.scale !== undefined && !isScaleMode(patch.scale)) return;
+    if (patch.masterVolumePercent !== undefined && !validVolumePercent(patch.masterVolumePercent)) return;
     if (patch.transposeSemitones !== undefined
         && (!Number.isInteger(patch.transposeSemitones) || patch.transposeSemitones < -24 || patch.transposeSemitones > 24)) return;
     if (patch.seed !== undefined) {
@@ -992,14 +1137,24 @@ export class ProjectService {
       }
     }
     const current = this.state();
-    const next = followHarmonyMode(current, { ...current, ...patch }, this.uiPreferences.harmonyFollowsMode());
-    this.commit(this.uiPreferences.manualPhrasesFollowMode() ? followManualPhraseMode(current, next) : next,
-      this.controlHistoryKey(['project'], patch));
+    const controlKey = this.controlHistoryKey(['project'], patch);
+    if (patch.masterVolumePercent !== undefined && controlKey !== undefined) {
+      if (patch.masterVolumePercent !== (current.masterVolumePercent ?? 100)) {
+        this.publishHistoryEdit(current, { ...current, masterVolumePercent: patch.masterVolumePercent }, controlKey);
+      }
+      return;
+    }
+    this.commit(this.followMode(current, { ...current, ...patch }), controlKey);
   }
 
-  updateRoleGeneratorSettings(role: ArrangedPart, patch: PartSettingsPatch): void {
+  private followMode(current: CompositionProject, proposed: CompositionProject): CompositionProject {
+    const next = followHarmonyMode(current, proposed, this.uiPreferences.harmonyFollowsMode());
+    return this.uiPreferences.manualPhrasesFollowMode() ? followManualPhraseMode(current, next) : next;
+  }
+
+  updateRoleGeneratorSettings(role: ArrangedPart, patch: PartSettingsPatch, compactAs?: string): void {
     const current = this.state();
-    const controlKey = this.controlHistoryKey(['part', 'global-role', role], patch);
+    const controlKey = this.controlHistoryKey(['part', 'global-role', role], patch, compactAs);
     if (role === 'drums' && 'pitch' in patch) return;
     if (!current.tracks.some((track) => track.role === role)) return;
     const tracks = current.tracks.map(track => track.role === role
@@ -1048,10 +1203,16 @@ export class ProjectService {
     this.commit({ ...current, editedPhrases, tracks: this.updatePrimaryTrack(current.tracks, part, { editedPhrase: undefined, phraseEdits: undefined }) });
   }
 
-  loadTrackPreset(role: ArrangedPart, tracks: unknown, replace: boolean): PartWorkflowResult {
+  loadTrackPreset(role: ArrangedPart | 'all', tracks: unknown, replace: boolean): PartWorkflowResult {
     const candidate = loadTrackPreset(this.state(), role, tracks, replace,
       (added, section) => generateTrackPresence(added, this.sectionTypeSettings.chances()[section.type]));
     return candidate ? this.commitPartWorkflow(candidate) : 'invalid';
+  }
+
+  loadSectionRolePreset(sectionId: string, role: ArrangedPart, tracks: unknown): PartWorkflowResult {
+    const current = this.state();
+    const candidate = loadSectionRolePreset(current, sectionId, role, tracks);
+    return candidate ? candidate === current ? 'unchanged' : this.commitPartWorkflow(candidate) : 'invalid';
   }
 
   addTrack(role: ArrangedPart, scorePoint?: { sectionId: string; midi: number; scope?: 'section' | 'global' }): string | undefined {
@@ -1068,15 +1229,21 @@ export class ProjectService {
       return match ? Math.max(maximum, Number(match[1])) : maximum;
     }, 0) + 1;
     const id = `track-${role}-${nextNumber}`;
-    const channel = role === 'drums' ? 10 : this.nextAvailableChannel(current.tracks);
+    const channel = assignTrackMidiChannel(role, current.tracks);
+    const kit = role === 'drums' && this.uiPreferences.drumRerollMode() === 'kit';
+    const retainedPitches = kit ? projectDrumPitches(current) : [];
+    const drumDefaults = retainedPitches.length === MAX_DRUM_SOUNDS && !retainedPitches.includes(DEFAULT_DRUM_SETTINGS.pitch) && source.role === 'drums'
+      ? { ...DEFAULT_DRUM_SETTINGS, pitch: source.generatorSettings.pitch } : DEFAULT_DRUM_SETTINGS;
     let track = { ...source, id, name: `${role[0].toUpperCase()}${nextNumber}`, midiChannel: channel,
       mix: { ...source.mix, muted: false, solo: false },
-      generatorSettings: copyPartSettings(role === 'drums' ? DEFAULT_DRUM_SETTINGS : source.generatorSettings),
+      generatorSettings: copyPartSettings(role === 'drums' ? drumDefaults : source.generatorSettings),
       rerollLocked: false,
       instrumentLocked: false,
+      ...(kit ? { drumPan: undefined, parameterLocks: undefined, mix: { ...source.mix, muted: false, solo: false, panPercent: 0 } } : {}),
       editedPhrase: role === 'drums' ? undefined : source.editedPhrase?.map((note) => ({ ...note })),
+      phraseGlides: undefined,
       phraseEdits: role === 'drums' ? undefined : source.phraseEdits?.map(edit => ({ ...edit, notes: edit.notes.map(note => ({ ...note })) })) } as CompositionTrack;
-    if (scorePoint) {
+    if (scorePoint && !kit) {
       track = { ...track, editedPhrase: undefined, phraseEdits: undefined } as CompositionTrack;
       const members = [...current.tracks.filter(member => member.role === role), track];
       const seed = this.trackRerollSeed(current, role, count);
@@ -1093,6 +1260,10 @@ export class ProjectService {
       ...(scorePoint && role !== 'drums' && section.id === scorePoint.sectionId && section.rolePartOverrides?.[role]?.transpose !== undefined
         ? { trackPartOverrides: { ...section.trackPartOverrides, [id]: { transpose: 0 } } } : {}),
     }));
+    if (kit && scorePoint) {
+      const staged = { ...current, tracks: [...current.tracks, track], arrangement };
+      track = this.planDrumKit(staged, [track], count).find(item => item.id === id) ?? track;
+    }
     if (scorePoint && role !== 'drums') {
       const candidate = { ...current, tracks: [...current.tracks, track], arrangement };
       let pitches: number[];
@@ -1122,12 +1293,13 @@ export class ProjectService {
     if (sourceIndex < 0) return undefined;
     const source = current.tracks[sourceIndex];
     const id = this.nextTrackId(current.tracks, source.role);
-    const channel = source.role === 'drums' ? 10 : this.nextAvailableChannel(current.tracks);
+    const channel = assignTrackMidiChannel(source.role, current.tracks);
     const duplicate = { ...source, id, name: `${source.name} copy`, midiChannel: channel,
       mix: { ...source.mix, muted: false, solo: false },
       generatorSettings: copyPartSettings(source.generatorSettings),
       editedPhrase: !options || options.manualNotes ? source.editedPhrase?.map((note) => ({ ...note })) : undefined,
-      phraseEdits: !options || options.manualNotes ? source.phraseEdits?.map(edit => ({ ...edit, notes: edit.notes.map(note => ({ ...note })) })) : undefined } as CompositionTrack;
+      phraseEdits: !options || options.manualNotes ? source.phraseEdits?.map(edit => ({ ...edit, notes: edit.notes.map(note => ({ ...note })) })) : undefined,
+      phraseGlides: !options || options.manualNotes ? source.phraseGlides : undefined } as CompositionTrack;
     const tracks = [...current.tracks];
     tracks.splice(options ? tracks.length : sourceIndex + 1, 0, duplicate);
     this.commit({ ...current, tracks, arrangement: current.arrangement.map((section) => ({
@@ -1135,6 +1307,7 @@ export class ProjectService {
       trackPresence: { ...section.trackPresence, [id]: (!options || options.presences) && (section.trackPresence[source.id] ?? false) },
       ...((!options || options.manualNotes) && section.generatedTrackIds?.includes(source.id) ? { generatedTrackIds: [...section.generatedTrackIds, id] } : {}),
       ...((!options || options.manualNotes) && section.trackPhrases?.[source.id] !== undefined ? { trackPhrases: { ...section.trackPhrases, [id]: section.trackPhrases[source.id].map(note => ({ ...note })) } } : {}),
+      ...((!options || options.manualNotes) && section.trackGlides?.[source.id] !== undefined ? { trackGlides: { ...section.trackGlides, [id]: section.trackGlides[source.id] } } : {}),
       ...(options?.presences && options.variations && section.variations ? { variations: { ...section.variations,
         choices: [...section.variations.choices, ...section.variations.choices.filter(choice => choice.trackId === source.id)
           .map(choice => ({ ...structuredClone(choice), trackId: id }))] } } : {}),
@@ -1144,10 +1317,10 @@ export class ProjectService {
     return this.state().tracks.some(track => track.id === id) ? id : undefined;
   }
 
-  updateTrack(trackId: string, patch: { name?: string; midiChannel?: number; mix?: Partial<MixChannelSettings> }): void {
+  updateTrack(trackId: string, patch: TrackVoicing & { name?: string; midiChannel?: number; mix?: Partial<MixChannelSettings> }): void {
     const current = this.state();
     const index = current.tracks.findIndex((track) => track.id === trackId);
-    if (index < 0 || (patch.name !== undefined && (!patch.name.trim() || patch.name.length > 48))
+    if (index < 0 || !validTrackVoicing(patch) || (patch.name !== undefined && (!patch.name.trim() || patch.name.length > 48))
         || (patch.midiChannel !== undefined && (!Number.isInteger(patch.midiChannel) || patch.midiChannel < 1 || patch.midiChannel > 16))
         || (patch.mix?.program !== undefined && (!Number.isInteger(patch.mix.program) || patch.mix.program < 0 || patch.mix.program > 127))
         || (patch.mix?.volumePercent !== undefined && !validVolumePercent(patch.mix.volumePercent))
@@ -1159,17 +1332,43 @@ export class ProjectService {
     if (track.role === 'drums' && ((patch.midiChannel !== undefined && patch.midiChannel !== 10)
       || patch.mix?.program !== undefined)) return;
     tracks[index] = { ...track, ...patch, name: patch.name?.trim() ?? track.name,
+      ...(track.role === 'drums' && patch.mix?.panPercent !== undefined ? { drumPan: 'fixed' as const } : {}),
       mix: patch.mix ? { ...track.mix, ...patch.mix,
         ...(patch.mix.volumePercent !== undefined ? { volumePercent: normalizeVolumePercent(patch.mix.volumePercent) } : {}),
         ...(patch.mix.solo === true ? { muted: false } : patch.mix.muted === true ? { solo: false } : {}) } : track.mix };
     if (patch.mix?.program !== undefined && patch.mix.program !== track.mix.program) {
       delete (tracks[index] as { instrumentPool?: string }).instrumentPool;
+      tracks[index] = clearInstrumentTone(tracks[index]);
     }
-    this.commit({ ...current, tracks }, Object.keys(patch).length === 1
-      ? this.controlHistoryKey(['track', trackId, ...(patch.mix ? ['mix'] : [])], patch.mix ?? patch) : undefined);
+    const controlKey = Object.keys(patch).length === 1
+      ? this.controlHistoryKey(['track', trackId, ...(patch.mix ? ['mix'] : [])], patch.mix ?? patch) : undefined;
+    if (controlKey !== undefined && patch.mix?.volumePercent !== undefined) {
+      if (tracks[index].mix.volumePercent !== track.mix.volumePercent) {
+        this.publishHistoryEdit(current, { ...current, tracks }, controlKey);
+      }
+      return;
+    }
+    this.commit({ ...current, tracks }, controlKey);
   }
 
-  updateTrackGeneratorSettings(trackId: string, patch: PartSettingsPatch): void {
+  updateTrackInstrumentTone(trackId: string, program: number, soundbankName: string, key: InstrumentToneKey,
+    value: number | undefined): void {
+    const current = this.state();
+    const track = current.tracks.find(item => item.id === trackId);
+    if (!track || track.role === 'drums' || track.mix.program !== program || soundbankName !== (current.soundbankName ?? 'synth')
+      || value !== undefined && !validInstrumentToneValue(key, value)) return;
+    const existing = track.instrumentTone?.soundbankName === soundbankName ? track.instrumentTone : undefined;
+    if (existing?.[key] === value) return;
+    const overrides = { ...existing };
+    if (value === undefined) delete overrides[key];
+    else overrides[key] = value;
+    delete overrides.soundbankName;
+    const next = Object.keys(overrides).length ? { ...track, instrumentTone: { soundbankName, ...overrides } } : clearInstrumentTone(track);
+    const tracks = current.tracks.map(item => item === track ? next : item);
+    this.publishHistoryEdit(current, { ...current, tracks }, this.controlHistoryKey(['track', trackId, 'instrumentTone'], { [key]: value }));
+  }
+
+  updateTrackGeneratorSettings(trackId: string, patch: PartSettingsPatch, compactAs?: string): void {
     const current = this.state();
     const index = current.tracks.findIndex((track) => track.id === trackId);
     if (index < 0) return;
@@ -1183,7 +1382,7 @@ export class ProjectService {
           : decodeDrums(generatorSettings) !== undefined;
     if (!validSettings) return;
     tracks[index] = { ...track, generatorSettings } as CompositionTrack;
-    this.commit({ ...current, tracks }, this.controlHistoryKey(['part', 'global-track', trackId], patch));
+    this.commit({ ...current, tracks }, this.controlHistoryKey(['part', 'global-track', trackId], patch, compactAs));
   }
 
   copyArrangementPhrase(request: ArrangementPhraseCopy): void {
@@ -1202,10 +1401,13 @@ export class ProjectService {
 
   /** Apply a multi-track phrase draft atomically, including mixed global and section destinations. */
   applyPhraseEdits(edits: readonly { trackId: string; sectionId?: string; notes: readonly PhraseNote[] | null;
-    range?: Omit<PhraseRangeEdit, 'notes'> }[]): boolean {
+    range?: Omit<PhraseRangeEdit, 'notes'> }[],
+    glides: readonly { trackId: string; sectionId?: string; edit: PhraseGlideEdit }[] = []): boolean {
     const current = this.state();
-    if (!edits.length || edits.some(edit => !current.tracks.some(track => track.id === edit.trackId)
-      || edit.sectionId !== undefined && !current.arrangement.some(section => section.id === edit.sectionId)
+    const validTarget = (target: { trackId: string; sectionId?: string }) => current.tracks.some(track => track.id === target.trackId)
+      && (target.sectionId === undefined || current.arrangement.some(section => section.id === target.sectionId));
+    if ((!edits.length && !glides.length) || glides.some(change => !validTarget(change) || !decodePhraseGlideEdits([change.edit]))
+      || edits.some(edit => !validTarget(edit)
       || edit.range !== undefined && (edit.sectionId !== undefined || edit.notes === null
         || !isPhraseRangeEdits([{ ...edit.range, notes: edit.notes }]))
       || edit.notes !== null && !edit.range && !isPhrase(edit.notes, edit.sectionId ? 2112 : undefined, edit.sectionId ? -64 : undefined))) return false;
@@ -1238,6 +1440,18 @@ export class ProjectService {
           if (track.editedPhrase === undefined) delete editedPhrases[track.role];
           else editedPhrases[track.role] = track.editedPhrase;
         }
+      }
+    }
+    for (const { trackId, sectionId, edit } of glides) {
+      if (sectionId !== undefined) {
+        arrangement = arrangement.map(section => {
+          if (section.id !== sectionId) return section;
+          const previous = Object.hasOwn(section.trackGlides ?? {}, trackId) ? section.trackGlides![trackId] : undefined;
+          return { ...section, trackGlides: { ...section.trackGlides, [trackId]: appendPhraseGlideEdit(previous, edit) } };
+        });
+      } else {
+        tracks = tracks.map(track => track.id === trackId
+          ? { ...track, phraseGlides: appendPhraseGlideEdit(track.phraseGlides, edit) } : track);
       }
     }
     const next = { ...current, tracks, arrangement, editedPhrases };
@@ -1324,9 +1538,12 @@ export class ProjectService {
       delete trackPartOverrides[trackId];
       const trackPhrases = { ...section.trackPhrases };
       delete trackPhrases[trackId];
+      const trackGlides = { ...section.trackGlides };
+      delete trackGlides[trackId];
       return { ...section, trackPresence, trackPartOverrides,
         ...(section.variations ? { variations: pruneVariations(section.variations, new Set([trackId])) } : {}),
         ...(section.trackPhrases !== undefined ? { trackPhrases } : {}),
+        ...(section.trackGlides !== undefined ? { trackGlides } : {}),
         ...(section.generatedTrackIds ? { generatedTrackIds: section.generatedTrackIds.filter(id => id !== trackId) } : {}) };
     });
     this.commit(fitVariationCapacity({ ...current, tracks: current.tracks.filter((candidate) => candidate.id !== trackId), arrangement }));
@@ -1444,7 +1661,7 @@ export class ProjectService {
   }
 
   setChordDegree(index: number, degree: number): void {
-    const chords = getDiatonicChords(this.state().key, this.state().scale);
+    const chords = getDiatonicChords(BASE_KEY, this.state().scale);
     if (!Number.isInteger(index) || index < 0 || index >= this.state().progression.length
         || !chords.some((chord) => chord.degree === degree)) {
       return;
@@ -1473,7 +1690,7 @@ export class ProjectService {
   }
 
   setProgression(progression: readonly number[]): void {
-    const chords = getDiatonicChords(this.state().key, this.state().scale);
+    const chords = getDiatonicChords(BASE_KEY, this.state().scale);
     if (progression.length < 1 || progression.length > 32
         || progression.some((degree) => !chords.some((chord) => chord.degree === degree))) {
       return;
@@ -1487,11 +1704,11 @@ export class ProjectService {
     const seed = BigInt(useProjectSeed ? project.seed : this.randomCompositionSeed());
     const context = sectionProject(project, section);
     const length = section?.customChords?.length ?? section?.chordDegrees?.length ?? project.progression.length;
-    const generated = generateHarmony(seed, length, context.key, context.scale, project.harmonySettings, project.melodyGlobal);
+    const generated = generateHarmony(seed, length, BASE_KEY, context.scale, project.harmonySettings, project.melodyGlobal);
     if (allSections) this.editAllSectionMusic(item => {
       const local = sectionProject(project, item);
       const count = item.customChords?.length ?? item.chordDegrees?.length ?? project.progression.length;
-      const harmony = generateHarmony(seed, count, local.key, local.scale, project.harmonySettings, project.melodyGlobal);
+      const harmony = generateHarmony(seed, count, BASE_KEY, local.scale, project.harmonySettings, project.melodyGlobal);
       return { ...item, chordDegrees: harmony.degrees, customChords: harmony.chords };
     });
     else if (section) this.setSectionMusicalState(section.id, { chordDegrees: generated.degrees, customChords: generated.chords });
@@ -1519,30 +1736,37 @@ export class ProjectService {
     this.commit({ ...this.state(), progression: [...DEFAULT_PROJECT.progression], progressionChords: undefined });
   }
 
+  beginPhraseHistory(): void {
+    this.lastControlEdit = null;
+    this.phraseHistoryBoundary.set({ pastLength: this.past.length, futureLength: this.future.length });
+  }
+
+  endPhraseHistory(): void {
+    if (!this.phraseHistoryActive()) return;
+    this.phraseHistoryBoundary.set(null);
+    this.lastControlEdit = null;
+  }
+
   undo(): void {
     this.lastControlEdit = null;
-    const previous = this.past.pop();
-    if (!previous) {
-      return;
-    }
+    if (!this.canUndo()) return;
+    const previous = this.past.pop()!;
     this.future.push(this.state());
     const restored = preserveAudition(previous, this.state());
     this.state.set(restored);
     this.persist();
-    this.refreshHistoryAvailability();
+    this.refreshHistory();
   }
 
   redo(): void {
     this.lastControlEdit = null;
-    const next = this.future.pop();
-    if (!next) {
-      return;
-    }
+    if (!this.canRedo()) return;
+    const next = this.future.pop()!;
     this.past.push(this.state());
     const restored = preserveAudition(next, this.state());
     this.state.set(restored);
     this.persist();
-    this.refreshHistoryAvailability();
+    this.refreshHistory();
   }
 
   private commit(next: CompositionProject, controlKey?: string): void {
@@ -1559,9 +1783,12 @@ export class ProjectService {
     // Exercise both the global preview and section/dependency pipeline before
     // publishing signals, changing history or persisting an unusable candidate.
     try {
-      for (const track of samePhraseInputs(current, next) ? [] : next.tracks) {
-        phraseForTrack(next, track);
-        resolvedTrackPhrase(next, track);
+      if (!samePhraseInputs(current, next)) {
+        validateMelodyGrids(next);
+        for (const track of next.tracks) {
+          phraseForTrack(next, track);
+          resolvedTrackPhrase(next, track);
+        }
       }
     } catch (error) {
       this.generationFailure.set(error instanceof Error ? error.message : 'The requested music could not be generated.');
@@ -1573,26 +1800,33 @@ export class ProjectService {
       this.persist();
       return;
     }
+    this.publishHistoryEdit(current, next, controlKey);
+  }
 
+  private publishHistoryEdit(current: CompositionProject, next: CompositionProject, controlKey?: string): void {
     const time = performance.now();
     const compact = this.compactHistory() && controlKey !== undefined
       && this.lastControlEdit?.key === controlKey && this.past.length > 0 && this.future.length === 0
       && time - this.lastControlEdit.time < COMPACT_HISTORY_WINDOW_MS;
     if (!compact) {
       this.past.push(current);
-      if (this.past.length > MAX_HISTORY) this.past.shift();
+      const evicted = this.past.length > MAX_HISTORY;
+      if (evicted) this.past.shift();
+      const boundary = this.phraseHistoryBoundary();
+      if (boundary && (evicted || boundary.futureLength > 0)) {
+        // A new branch discards the old redo entries. Trimming the oldest snapshot shifts the opening position.
+        this.phraseHistoryBoundary.set({ pastLength: Math.max(0, boundary.pastLength - Number(evicted)), futureLength: 0 });
+      }
     }
     this.lastControlEdit = this.compactHistory() && controlKey !== undefined ? { key: controlKey, time } : null;
     this.future.length = 0;
     this.state.set(next);
     this.persist();
-    this.refreshHistoryAvailability();
+    this.refreshHistory();
   }
 
-  private refreshHistoryAvailability(): void {
+  private refreshHistory(): void {
     this.historyRevision.update(revision => revision + 1);
-    this.undoAvailable.set(this.past.length > 0);
-    this.redoAvailable.set(this.future.length > 0);
   }
 
   private updatePrimaryTrack(
@@ -1606,7 +1840,10 @@ export class ProjectService {
       if (updated || track.role !== role) return track;
       updated = true;
       const next = { ...track, ...patch } as CompositionTrack;
-      if (patch.mix && patch.mix.program !== track.mix.program) delete (next as { instrumentPool?: string }).instrumentPool;
+      if (patch.mix && patch.mix.program !== track.mix.program) {
+        delete (next as { instrumentPool?: string }).instrumentPool;
+        return clearInstrumentTone(next);
+      }
       return next;
     });
   }
@@ -1618,29 +1855,32 @@ export class ProjectService {
     return `track-${role}-${index}`;
   }
 
-  private nextAvailableChannel(tracks: readonly CompositionTrack[]): number {
-    const used = new Set(tracks.filter((track) => track.role !== 'drums').map((track) => track.midiChannel));
-    for (let channel = 1; channel <= 16; channel++) if (channel !== 10 && !used.has(channel)) return channel;
-    return 1;
-  }
-
   private loadProject(): CompositionProject {
-    for (const key of [STORAGE_KEY, LEGACY_STORAGE_KEY]) {
-      try {
-        const raw = globalThis.sessionStorage?.getItem(key);
-        if (!raw) continue;
+    try {
+      const raw = globalThis.sessionStorage?.getItem(STORAGE_KEY);
+      if (raw) {
         const value: unknown = JSON.parse(raw);
         const decoded = decodeProject(value, this.sectionTypeSettings.chances(), Math.random);
         if (decoded) {
+          this.restoredSession = true;
+          if (value && typeof value === 'object' && 'workspaceRecovery' in value) {
+            const recovery = value.workspaceRecovery as Partial<SessionRecovery> | null;
+            if (recovery && typeof recovery.tabId === 'string' && typeof recovery.automaticSeed === 'boolean'
+              && (recovery.workspaceRevision === null || typeof recovery.workspaceRevision === 'string')) {
+              this.sessionRecovery = { tabId: recovery.tabId, automaticSeed: recovery.automaticSeed,
+                workspaceRevision: recovery.workspaceRevision,
+                pendingWorkspaceRevisions: Array.isArray(recovery.pendingWorkspaceRevisions)
+                  ? recovery.pendingWorkspaceRevisions.filter(revision => typeof revision === 'string') : undefined };
+            }
+          }
           return decoded;
         }
-        this.warnProjectLoadFailure(`session storage (${key})`, value);
-      } catch (error) {
-        console.warn(`Could not load project from session storage (${key}).`, error);
+        this.warnProjectLoadFailure(`session storage (${STORAGE_KEY})`, value);
       }
+    } catch (error) {
+      console.warn(`Could not load project from session storage (${STORAGE_KEY}).`, error);
     }
-    const initial = copyDefaultProject(this.sectionTypeSettings.chances(), Math.random);
-    return initial;
+    return copyDefaultProject(this.sectionTypeSettings.chances(), Math.random);
   }
 
   private warnProjectLoadFailure(source: string, value: unknown): void {
@@ -1654,17 +1894,39 @@ export class ProjectService {
     this.persistence.schedule();
   }
 
-  private writeWorkspace(): void {
+  private async writeWorkspace(): Promise<void> {
+    const activeId = this.activeProjectTabId();
+    const revision = globalThis.crypto.randomUUID();
+    const recovery: SessionRecovery = {
+      tabId: activeId, automaticSeed: this.automaticSeed(), workspaceRevision: this.workspaceRevision,
+      pendingWorkspaceRevisions: [...this.pendingWorkspaceRevisions],
+    };
+    this.pendingWorkspaceRevisions.add(revision);
+    this.latestWorkspaceRevision = revision;
+    let activeProject: ReturnType<typeof encodeProjectStorage> | undefined;
+    let sessionSaved = false;
+    // The session copy must be available even if a pagehide transaction is interrupted.
     try {
-      globalThis.sessionStorage?.setItem(STORAGE_KEY, JSON.stringify(encodeProjectStorage(this.state())));
-    } catch {
-      // Keep the project usable if storage is disabled or full.
+      activeProject = encodeProjectStorage(this.state());
+      globalThis.sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ ...activeProject, workspaceRecovery: recovery }));
+      sessionSaved = true;
+    } catch (error) {
+      console.error('Autosave failed to write the active project to sessionStorage.', error);
     }
-    if (!this.tabs || !this.activeProjectTabId()) return;
     try {
-      globalThis.localStorage?.setItem(TABS_STORAGE_KEY, JSON.stringify({ activeId: this.activeProjectTabId(),
-        tabs: this.tabs().map(tab => ({ ...tab, project: encodeProjectStorage(tab.project),
-          past: tab.past.map(encodeProjectStorage), future: tab.future.map(encodeProjectStorage) })) }));
-    } catch { /* Tabs remain usable when browser storage is disabled or full. */ }
+      await this.workspaceStorage.write({ activeId, revision,
+        tabs: this.tabs().map(tab => ({ ...tab,
+          project: tab.id === activeId && activeProject ? activeProject : encodeProjectStorage(tab.project),
+          past: tab.past.map(encodeProjectStorage), future: tab.future.map(encodeProjectStorage) })) });
+      this.workspaceRevision = revision;
+      if (revision === this.latestWorkspaceRevision) this.persistenceFailure.set(null);
+    } catch (error) {
+      console.error('Autosave failed to write the workspace to IndexedDB.', error);
+      if (revision === this.latestWorkspaceRevision) this.persistenceFailure.set(sessionSaved
+        ? 'Autosave could not save the workspace. Reloading this tab can recover the active project. Export a project file before closing the tab.'
+        : 'Autosave could not save your latest changes. Export a project file before reloading or closing the tab.');
+    } finally {
+      this.pendingWorkspaceRevisions.delete(revision);
+    }
   }
 }

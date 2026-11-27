@@ -1,12 +1,12 @@
 import { MANUAL_PARAMETER_TARGETS } from '../../core/music/part-settings';
 /** Musical impact categories shared by the quick panel and inspector across roles. */
 export const PART_CONTROL_GROUPS = [
-  { id: 'rhythm', label: 'Rhythm', keys: ['speed', 'hitsPerPattern', 'rhythm', 'euclideanPulses', 'patternShift', 'patternFlip', 'customPattern', 'pauseChance', 'fillPauses', 'humanize'] },
-  { id: 'pitch', label: 'Pitch', keys: ['transpose', 'chordNoteChoices', 'octaveInterval', 'octaves', 'voicing', 'chordNotesStretch', 'stretchEnabled'] },
+  { id: 'rhythm', label: 'Rhythm', keys: ['speed', 'entryPlacement', 'rhythmicGrouping', 'syncopation', 'rhythmicReuse', 'motifLength', 'variationLocation', 'hitsPerPattern', 'rhythm', 'euclideanPulses', 'patternShift', 'patternFlip', 'customPattern', 'pauseChance', 'fillPauses', 'humanize'] },
+  { id: 'pitch', label: 'Pitch', keys: ['transpose', 'chordNoteChoices', 'pitchReuse', 'octaveInterval', 'octaves', 'voicing', 'chordNotesStretch', 'stretchEnabled'] },
   { id: 'structure', label: 'Structure', keys: ['chordSpanFill', 'fillFlip', 'chordSpan', 'patternRepeat', 'melodyPatternOffsets', 'patternJoinMode'] },
   { id: 'shape', label: 'Shape', keys: ['noteVariation', 'maxBlockChange', 'blockJump', 'patternFlexible', 'pattern', 'transitionChance', 'transitionSplit', 'strum', 'strumType', 'strumPauseChance'] },
-  { id: 'timing', label: 'Timing', keys: ['noteLengthMultiplier', 'noteLengthPercent', 'exceptionChance', 'swingPercent', 'offset', 'feedbackCount', 'feedbackDuration'] },
-  { id: 'dynamics', label: 'Dynamics', keys: ['velocityMin', 'velocityMax', 'useCustomVelocities', 'customVelocities', 'accents', 'feedbackVol'] },
+  { id: 'timing', label: 'Timing', keys: ['noteLengthMultiplier', 'articulationContrast', 'noteLengthPercent', 'exceptionChance', 'swingPercent', 'offset', 'feedbackCount', 'feedbackDuration'] },
+  { id: 'dynamics', label: 'Dynamics', keys: ['velocityMin', 'velocityMax', 'useCustomVelocities', 'customVelocities', 'accents', 'velocityContrast', 'feedbackVol'] },
   { id: 'other', label: 'Other', keys: [] },
 ] as const;
 

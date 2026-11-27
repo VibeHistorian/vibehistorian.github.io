@@ -1,10 +1,11 @@
+import { validVolumePercent } from '../audio/mix-values';
 import { validDrumKit, reconcileDrumKit } from './project-drum-kit';
 import { validOutputSettings } from '../music/output-processing';
 import { validVariationPolicy } from '../music/arrangement-variations';
 import type { ArrangedPart } from '../music/part-role';
-import type { CompositionProject } from './project.model';
+import { PROJECT_SCHEMA_VERSION, type CompositionProject } from './project.model';
 import type { TrackGenerationPolicies } from '../music/generation-policy.model';
-import { KEYS, validProgressionChords } from '../music/harmony';
+import { validProgressionChords } from '../music/harmony';
 import { isScaleMode } from '../music/scales';
 import { decodeMelodyGlobal } from '../music/melody-global-settings';
 import { decodeHarmonySettings } from '../music/harmony-voicing';
@@ -14,6 +15,20 @@ import { decodeTracks, decodeEditedPhrases } from './project-track-decoder';
 import { decodeArrangement } from './project-arrangement-decoder';
 import { decodeStoredArrangement } from './project-storage';
 import type { SectionTypeChanceSettings } from './section-type-chances';
+import { melodyGrid } from '../music/melody-grid';
+
+/** Check inherited grids even when a manual phrase currently masks generation. */
+export function validateMelodyGrids(project: Pick<CompositionProject, 'tracks' | 'arrangement'>): void {
+  for (const track of project.tracks) {
+    if (track.role !== 'melody') continue;
+    melodyGrid(track.generatorSettings);
+    for (const section of project.arrangement) {
+      const rolePatch = section.rolePartOverrides?.melody;
+      const trackPatch = section.trackPartOverrides?.[track.id];
+      if (rolePatch || trackPatch) melodyGrid({ ...track.generatorSettings, ...rolePatch, ...trackPatch });
+    }
+  }
+}
 
 /** Decode imported/session data, retaining the existing optional-field defaults and recovery rules. */
 export function decodeProject(value: unknown, chances: SectionTypeChanceSettings, random: () => number): CompositionProject | undefined {
@@ -23,9 +38,10 @@ export function decodeProject(value: unknown, chances: SectionTypeChanceSettings
 
   const project = value as Partial<CompositionProject>;
   const validBase = typeof project.name === 'string'
-    && typeof project.key === 'string' && KEYS.includes(project.key)
     && (isScaleMode(project.scale))
     && validOutputSettings(project)
+    && (project.masterVolumePercent === undefined || validVolumePercent(project.masterVolumePercent))
+    && (project.soundbankName === undefined || typeof project.soundbankName === 'string')
     && (project.transposeSemitones === undefined || (Number.isInteger(project.transposeSemitones) && project.transposeSemitones >= -24 && project.transposeSemitones <= 24))
     && (project.randomizeTempoOnCompose === undefined || typeof project.randomizeTempoOnCompose === 'boolean')
     && (project.randomizeHarmonyOnCompose === undefined || typeof project.randomizeHarmonyOnCompose === 'boolean')
@@ -54,15 +70,18 @@ export function decodeProject(value: unknown, chances: SectionTypeChanceSettings
   if (!arrangement || !editedPhrases || !tracks) {
     return undefined;
   }
+  try { validateMelodyGrids({ tracks, arrangement }); }
+  catch { return undefined; }
   const trackIds = new Set(tracks.map((track) => track.id));
   if (arrangement.some((section) => Object.keys(section.trackPresence).some((trackId) => !trackIds.has(trackId)))) return undefined;
   const decoded: CompositionProject = {
-    schemaVersion: 12,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     name: project.name!,
-    key: project.key!,
     scale: project.scale!,
     transposeSemitones: project.transposeSemitones ?? 0,
     tempoBpm: project.tempoBpm!,
+    ...(project.masterVolumePercent !== undefined ? { masterVolumePercent: project.masterVolumePercent } : {}),
+    ...(project.soundbankName !== undefined ? { soundbankName: project.soundbankName } : {}),
     ...(project.humanization ? { humanization: { ...project.humanization } } : {}),
     ...(project.midiPadding ? { midiPadding: { ...project.midiPadding } } : {}),
     ...(project.randomizeTempoOnCompose !== undefined ? { randomizeTempoOnCompose: project.randomizeTempoOnCompose } : {}),
@@ -100,9 +119,11 @@ export function isProject(value: unknown, chances: SectionTypeChanceSettings, ra
   const project = value as Partial<CompositionProject>;
   const tracks = decodeTracks(project.tracks);
   return typeof project.name === 'string'
-    && typeof project.key === 'string' && KEYS.includes(project.key)
+    && !Object.hasOwn(project, 'key')
     && (isScaleMode(project.scale))
     && validOutputSettings(project)
+    && (project.masterVolumePercent === undefined || validVolumePercent(project.masterVolumePercent))
+    && (project.soundbankName === undefined || typeof project.soundbankName === 'string')
     && (project.transposeSemitones === undefined || (Number.isInteger(project.transposeSemitones) && project.transposeSemitones >= -24 && project.transposeSemitones <= 24))
     && (project.randomizeTempoOnCompose === undefined || typeof project.randomizeTempoOnCompose === 'boolean')
     && (project.randomizeHarmonyOnCompose === undefined || typeof project.randomizeHarmonyOnCompose === 'boolean')

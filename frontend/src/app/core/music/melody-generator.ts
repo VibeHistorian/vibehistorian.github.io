@@ -19,6 +19,8 @@ import type { GenerationHarmony } from './harmony-voicing';
 import type { MelodySkeleton } from './melody-chord-inference';
 import { generateContextualMelody } from './contextual-melody';
 import { durationBlocks, durationError } from './durations';
+import { melodyGrid, melodyGridBlocks } from './melody-grid';
+import { mapChordBeat, mapChordNotes } from './section-context';
 
 const MAJOR = [0, 2, 4, 5, 7, 9, 11];
 const DURATION_MULTIPLIER = 0.95; // MidiGenerator.RunOptions.defaults()
@@ -29,6 +31,12 @@ function repeated(values: readonly number[], count: number): number[] {
   const result = [...values];
   while (result.length < count) result.push(...result);
   return result;
+}
+
+/** Close the rounding gap left by the Java rhythm helpers on fractional beats. */
+function fitRhythmLength(durations: readonly number[], length: number): number[] {
+  const starts = durations.slice(0, -1);
+  return [...starts, length - starts.reduce((sum, value) => sum + value, 0)];
 }
 
 function degreePitch(degree: number): number {
@@ -72,7 +80,7 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
   progression: readonly number[], settings: MelodySettings, notesSeedOffset = 0,
   publishPattern?: (notes: readonly Pick<PhraseNote, 'midi' | 'startBeat'>[]) => void,
   globalSettings: MelodyGlobalSettings = {}, customChords?: readonly (ProgressionChord | null)[],
-  harmony?: GenerationHarmony, publishSkeleton?: (notes: MelodySkeleton) => void): PhraseNote[] {
+  harmony?: GenerationHarmony, publishSkeleton?: (notes: MelodySkeleton) => void, actualBeats = false): PhraseNote[] {
   if (!decodeMelodyGlobal(globalSettings)) throw new RangeError('Invalid global Melody inputs.');
   const globals = resolveMelodyInputs(settings, globalSettings);
   if (!validProgressionChords(customChords, progression.length)) throw new RangeError('Invalid Melody harmony.');
@@ -91,14 +99,26 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
     || offsets.some((offset) => !Number.isInteger(offset) || offset < -16 || offset > 16)) throw new RangeError('Unsupported block melody inputs.');
   if (globals.contextualMelody) {
     const result = generateContextualMelody(seed, key, scale, progression, settings, notesSeedOffset, globals, customChords, harmony);
+    if (actualBeats && harmony?.durations) {
+      const durations = harmony.durations;
+      publishPattern?.(result.pattern.map(note => ({ ...note, startBeat: mapChordBeat(note.startBeat, durations) })));
+      publishSkeleton?.(result.skeleton);
+      return mapChordNotes(result.notes, durations);
+    }
     publishPattern?.(result.pattern);
     publishSkeleton?.(result.skeleton);
     return result.notes;
   }
   const usesDurations = settings.rhythm === 'durations';
+  const grid = melodyGrid(settings);
+  const hits = settings.hitsPerPattern ?? 8;
+  const gridBlocks = grid && melodyGridBlocks(grid, hits);
+  const exactStart = (beat: number) => grid ? Math.round(beat * hits / 4) * 4 / hits : beat;
   if (usesDurations) {
     const error = durationError(settings);
     if (error) throw new RangeError(error);
+  }
+  if (usesDurations || grid) {
     // Supplied durations own their note/rest boundaries, including the first and last pauses.
     settings = { ...settings, splitChance: 0, startNoteChance: 100, pauseChance: 0, fillPauses: false };
   }
@@ -108,7 +128,8 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
   const [minimum, maximum] = velocityBounds(settings, [80, 105]);
   const accent = settings.accents ?? 100;
   const choices = repeated(targets, progression.length), structure = repeated(offsets, progression.length);
-  const cache = new Map<number, Pattern>(), rhythms = new Map<number, readonly number[]>();
+  const cache = new Map<string, Pattern>(), rhythms = new Map<string, readonly number[]>();
+  const chordDurations = actualBeats && !usesDurations && !grid ? harmony?.durations : undefined;
   const byChord: Note[][] = [];
   const outerQuick = (speed - 50) * 4;
   const outerWeights = cumulativeWeights([200 + outerQuick, Math.max(1, 200 + outerQuick / 2), 200 + outerQuick, 200 - outerQuick]);
@@ -116,14 +137,18 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
   const starting = (index: number) => startingMelodyTarget(roots, choices, index, globals.blockTargetMode);
   for (let chord = 0; chord < progression.length; chord++) {
     const originalOffset = structure[chord], offset = Math.max(0, Math.abs(originalOffset) - 1);
-    const customBlocks = usesDurations ? durationBlocks(settings, blockSeed, chord, globals.patternEffect !== 1 ? offset : -1) : undefined;
+    const chordDuration = chordDurations?.[chord] ?? 4;
+    const patternKey = `${offset}:${chordDuration}`;
+    const customBlocks = gridBlocks ?? (usesDurations
+      ? durationBlocks(settings, blockSeed, chord, globals.patternEffect !== 1 ? offset : -1) : undefined);
     let durations = customBlocks?.map(block => block.reduce((sum, value) => sum + Math.abs(value), 0))
-      ?? (globals.patternEffect !== 1 ? rhythms.get(offset) : undefined);
+      ?? (globals.patternEffect !== 1 ? rhythms.get(patternKey) : undefined);
     if (!durations) {
-      durations = blockRhythm(int(blockSeed + offset), 4, outerWeights);
-      rhythms.set(offset, durations);
+      durations = blockRhythm(int(blockSeed + offset), chordDuration, outerWeights);
+      if (chordDurations && chordDuration !== 4) durations = fitRhythmLength(durations, chordDuration);
+      rhythms.set(patternKey, durations);
     }
-    const first = starting(chord), next = starting(chord + 1), existing = usesDurations ? undefined : cache.get(offset);
+    const first = starting(chord), next = starting(chord + 1), existing = customBlocks ? undefined : cache.get(patternKey);
     let changes = existing && globals.patternEffect > 0 ? existing.changes
       : blockChangeSequence(first, next, blockSeed, durations.length, maxChange, globals.maxDirectionChanges);
     // Java stores the sequence's direction count alongside its unadjusted changes.
@@ -142,11 +167,13 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
       blocks = durations.map((duration, index) => {
         const shapeSeed = int(blockSeed + offset + index);
         if (index > 0) startingDegree += changes[index - 1];
+        const shortBlock = chordDurations && duration < 0.5;
         const shape = selectMelodyBlock(changes[index], jump, new JavaRandom(shapeSeed),
           new JavaRandom(shapeSeed).nextInt(100) < globals.newBlocksChance,
           customBlocks ? customBlocks[index].filter(value => value > 0).length
+            : shortBlock ? Math.max(1, Math.floor((duration + 1e-9) / 0.125))
             : globals.patternEffect !== 1 ? existing?.blocks[index]?.notes.length : undefined, variance, directions,
-          globals.blockChangePreference, globals.blockTypeWeights, startingDegree, previousType);
+          globals.blockChangePreference, globals.blockTypeWeights, startingDegree, previousType, grid !== undefined || !!shortBlock);
         const notes = shape.notes;
         if (customBlocks && notes.length !== customBlocks[index].filter(value => value > 0).length)
           throw new RangeError('No melody block fits this number of notes. Split a note or change the block settings.');
@@ -154,7 +181,8 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
         variance = Math.max(0, variance - blockVariance(notes));
         directions = Math.max(0, directions - directionChanges(notes));
         const noteDurations = customBlocks ? customBlocks[index].filter(value => value > 0) : noteRhythm(shapeSeed, duration, notes.length, speed);
-        return { notes, durations: noteDurations };
+        const rhythms = chordDurations && chordDuration !== 4 ? fitRhythmLength(noteDurations, duration) : noteDurations;
+        return { notes, durations: rhythms };
       });
       if (flexible && existing && globals.patternEffect > 0) blocks = [...existing.blocks.slice(0, -1), blocks[blocks.length - 1]];
     }
@@ -191,19 +219,19 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
         const sounded = notes.splice(blockStart);
         let sound = 0;
         for (const value of customBlocks[index]) {
-          const duration = Math.abs(value) * (0.75 + durationRandom.nextDouble() / 4) * DURATION_MULTIPLIER;
+          const duration = grid ? Math.abs(value) : Math.abs(value) * (0.75 + durationRandom.nextDouble() / 4) * DURATION_MULTIPLIER;
           notes.push(value > 0 ? { ...sounded[sound++], duration }
             : { midi: -1, rhythm: -value, duration, velocity: 0, offset: 0 });
         }
       }
     });
-    if (!existing) cache.set(offset, { changes, blocks });
+    if (!existing) cache.set(patternKey, { changes, blocks });
     byChord.push(notes);
   }
   // Java skeleton pitches precede part transpose; the TS phrase path applies it during assembly.
   // Copy canonical values before expansion mutates objects, without consuming random values.
   publishSkeleton?.(byChord.map(notes => notes.map(note => ({ midi: note.midi < 0 ? -1 : note.midi - (settings.transpose ?? 0), rhythm: note.rhythm }))));
-  const expanded = expandMelody(byChord, settings, baseSeed, notesSeedOffset, minimum, maximum);
+  const expanded = expandMelody(byChord, settings, baseSeed, notesSeedOffset, minimum, maximum, chordDurations);
   byChord.splice(0, byChord.length, ...expanded);
   const all = byChord.flat(), firstPitches = byChord.map((notes) => notes[0].midi);
   applyMelodyTonalTargets(byChord, scale, globals.tonicNoteTarget, globals.modeNoteTarget, notesSeedOffset);
@@ -239,28 +267,36 @@ export function generateMelody(seed: bigint | number, key: string, scale: ScaleM
     const remaining = notes.filter((note) => !removed.has(note)), first = remaining[0];
     if (!first) return;
     if (fill[chord] && (first.midi >= 0 || globals.fillPausesPerChord)) first.midi = firstPitches[chord];
-    if (!usesDurations && remaining.length >= 3 && first.midi >= 0 && first.duration < 1.1
+    if (!usesDurations && !grid && remaining.length >= 3 && first.midi >= 0 && first.duration < 1.1
       && remaining[1].midi !== first.midi && remaining[2].midi !== first.midi) first.duration *= 1 + accent / 200;
   });
   delayMelodyStarts(byChord.map(notes => notes.filter(note => !removed.has(note))), settings, baseSeed);
   adjustMelodyMinorChords(byChord, roots);
+  if (grid) {
+    const attacks = grid.filter(value => value > 0).length;
+    if (byChord.some((notes, chord) => fill[chord] && notes.filter(note => note.midi >= 0).length !== attacks)) {
+      throw new RangeError('This Melody pattern cannot sound all its attacks with the current pitch settings.');
+    }
+  }
   const final = all.filter((note) => !removed.has(note));
   if (publishPattern) {
     const patternNotes: Array<Pick<PhraseNote, 'midi' | 'startBeat'>> = [];
+    let chordStart = 0;
     byChord.forEach((notes, chord) => {
-      let time = chord * 4;
+      let time = chordStart;
       for (const note of notes.filter(note => !removed.has(note))) {
-        patternNotes.push({ startBeat: time + note.offset, midi: note.midi < 0 ? -1
+        patternNotes.push({ startBeat: exactStart(time) + note.offset, midi: note.midi < 0 ? -1
           : convertScalePitch(note.midi, MAJOR, scaleNotes(scale)) + tonic });
         time += note.rhythm;
       }
+      chordStart += chordDurations?.[chord] ?? 4;
     });
     publishPattern(patternNotes);
   }
-  swingNotes(final, settings.swingPercent ?? 50);
+  if (!grid) swingNotes(final, settings.swingPercent ?? 50);
   const length = settings.noteLengthMultiplier ?? 100;
   let time = 0;
-  const starts = final.map((note) => { const start = time; time += note.rhythm; return start; });
+  const starts = final.map((note) => { const start = exactStart(time); time += note.rhythm; return start; });
   return final.flatMap((note, index) => {
     let duration = note.duration * length / 100;
     if (length > 100) {

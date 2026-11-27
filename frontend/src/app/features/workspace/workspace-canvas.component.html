@@ -1,7 +1,14 @@
-@if (projects.generationError(); as error) {
-  <div class="generation-error" role="alert">
-    <span>Change cancelled. Previous working state kept. {{ error }}</span>
-    <button type="button" (click)="projects.dismissGenerationError()" aria-label="Dismiss generation error">Dismiss</button>
+@if (projects.generationError() || projects.persistenceError()) {
+  <div class="workspace-alerts">
+    @if (projects.generationError(); as error) {
+      <div class="workspace-alert" role="alert">
+        <span>Change cancelled. Previous working state kept. {{ error }}</span>
+        <button type="button" (click)="projects.dismissGenerationError()" aria-label="Dismiss generation error">Dismiss</button>
+      </div>
+    }
+    @if (projects.persistenceError(); as error) {
+      <div class="workspace-alert" role="alert">{{ error }}</div>
+    }
   </div>
 }
 <section class="workspace-canvas" [class.quick-layout-editing]="preferences.editingQuickSettings()" aria-label="Song workspace" (pointerdown)="beginEmptyMiddleClick($event)" (pointerup)="endEmptyMiddleClick($event)" (pointercancel)="cancelEmptyMiddleClick()" (auxclick)="applyOnEmptyMiddleClick($event)">
@@ -11,36 +18,37 @@
         <section class="track-group" [class]="'track-group ' + group.role" [class.group-selected]="selectedRole() === group.role">
           <header class="group-heading">
             <button type="button" class="group-select" [disabled]="editing()" [attr.aria-pressed]="selectedRole() === group.role" [attr.aria-expanded]="!isGroupCollapsed(group.role)" (click)="selectRoleHeading(group.role)"
-              [attr.aria-label]="group.name" [title]="group.name + ' — Select role; middle-click to solo only this role'" (mousedown)="preventSelectionScroll($event)" (auxclick)="soloSelection($event, roleTrackIds(group.role))">
+              [attr.aria-label]="group.name" [vcTooltip]="group.name + ' — Select role; middle-click to solo only this role'" (mousedown)="preventSelectionScroll($event)" (auxclick)="soloSelection($event, roleTrackIds(group.role))">
               <svg class="group-role-icon" viewBox="0 0 36 36" width="24" height="24" aria-hidden="true" focusable="false"><use [attr.href]="'role-icons.svg#' + group.role" /></svg>
             </button>
             <vc-mix-buttons class="group-mix-controls" [trackIds]="roleTrackIds(group.role)" [label]="group.name + ' tracks'" />
             <div class="group-policy-toggles">
-              <button type="button" class="group-policy-toggle" aria-label="On Compose"
-                title="On Compose: reroll this role's track settings when composing"
+              <button type="button" class="group-policy-toggle vc-button vc-toggle vc-toggle-steady" aria-label="On Compose"
+                vcTooltip="On Compose: reroll this role's track settings when composing"
                 [class.active]="policyFor(group.role).onCompose === true" [attr.aria-pressed]="policyFor(group.role).onCompose === true"
                 [disabled]="editing()" (click)="updateRolePolicy(group.role, { onCompose: !policyFor(group.role).onCompose })">✦</button>
-              <button type="button" class="group-policy-toggle" aria-label="Randomize instruments"
-                title="Randomize instruments: choose instruments on settings rerolls and when increasing the track total"
+              <button type="button" class="group-policy-toggle vc-button vc-toggle vc-toggle-steady" aria-label="Randomize instruments"
+                vcTooltip="Randomize instruments: choose instruments on settings rerolls and when increasing the track total"
                 [class.active]="instrumentPolicyFor(group.role).randomize" [attr.aria-pressed]="instrumentPolicyFor(group.role).randomize"
                 [disabled]="editing()" (click)="updateInstrumentPolicy(group.role, { randomize: !instrumentPolicyFor(group.role).randomize })">♪</button>
             </div>
             <input class="group-count" type="number" [min]="minimumRoleCount()[group.role]" [max]="64 - project().tracks.length + tracksFor(group.role).length" step="1"
-              [attr.aria-label]="group.name + ' track count'" title="Change total tracks; locked tracks are kept"
+              [attr.aria-label]="group.name + ' track count'" vcTooltip="Change total tracks; locked tracks are kept"
               [value]="tracksFor(group.role).length" [disabled]="editing()" (focus)="$any($event.target).select()"
               (keydown.enter)="$any($event.target).blur()" (change)="changeRoleCount(group.role, $event)" />
-            <button type="button" class="add-track-button" [disabled]="editing()" (click)="addTrack(group.role)"
-              [attr.aria-label]="'Add ' + group.name + ' track'" [title]="'Add ' + group.name + ' track'">＋</button>
-              <button type="button" class="add-track-button" [attr.aria-label]="'Reroll ' + group.name + ' tracks'" [title]="'Reroll unlocked ' + group.name + ' track settings'"
+            <button type="button" class="add-track-button vc-button" [disabled]="editing()" (click)="addTrack(group.role)"
+              [attr.aria-label]="'Add ' + group.name + ' track'" [vcTooltip]="'Add ' + group.name + ' track'">＋</button>
+              <button type="button" class="add-track-button vc-button" [attr.aria-label]="'Reroll ' + group.name + ' tracks'" [vcTooltip]="'Reroll unlocked ' + group.name + ' track settings'"
                 [disabled]="editing() || !canRerollRole(group.role)" (click)="rerollRole(group.role)">↻</button>
-            <vc-context-menu [items]="presetContextItems(group.role)" (action)="loadQuickPreset(group.role, $event)"><button type="button" class="add-track-button" [disabled]="editing()" [attr.aria-label]="group.name + ' preset manager'" (contextmenu)="refreshQuickPresets($event)" title="Manage track presets · Right-click for quick presets · Shift+right-click to invert Replace" aria-haspopup="dialog" (click)="openTrackPresets(group.role)">☰</button></vc-context-menu>
-            <button type="button" class="collapse-group-button" [disabled]="editing()" [attr.aria-expanded]="!isGroupCollapsed(group.role)"
+            <vc-context-menu [items]="presetContextItems(group.role)" (action)="loadQuickPreset(group.role, $event)"><button type="button" class="add-track-button vc-button" [disabled]="editing()" [attr.aria-label]="group.name + ' preset manager'" (contextmenu)="refreshQuickPresets($event)" vcTooltip="Manage track presets · Right-click for quick presets · Shift+right-click to invert Replace" aria-haspopup="dialog" (click)="openTrackPresets(group.role)">☰</button></vc-context-menu>
+            <button type="button" class="collapse-group-button vc-button" [disabled]="editing()" [attr.aria-expanded]="!isGroupCollapsed(group.role)"
               [attr.aria-label]="(isGroupCollapsed(group.role) ? 'Expand ' : 'Collapse ') + group.name + ' randomization settings'"
-              [title]="(isGroupCollapsed(group.role) ? 'Expand ' : 'Collapse ') + group.name + ' randomization settings'"
+              [vcTooltip]="(isGroupCollapsed(group.role) ? 'Expand ' : 'Collapse ') + group.name + ' randomization settings'"
               (click)="toggleGroupCollapsed(group.role)">{{ isGroupCollapsed(group.role) ? '›' : '▵' }}</button>
           </header>
           <div class="track-policy-header">
             <vc-track-generation-policy [role]="group.role" [policy]="policyFor(group.role)" [expanded]="!isGroupCollapsed(group.role)" [disabled]="editing()" (policyChanged)="updateRolePolicy(group.role, $event)"
+              [drumRerollMode]="preferences.drumRerollMode()"
               (reseedRequested)="reseedRole(group.role)" [instrumentPolicy]="instrumentPolicyFor(group.role)" (instrumentPolicyChanged)="updateInstrumentPolicy(group.role, $event)" />
             @if (rerollMessageFor(group.role)) { <span role="status">{{ rerollMessageFor(group.role) }}</span> }
           </div>
@@ -48,11 +56,12 @@
             <p class="generation-status">Manual notes · automatic generation coming later</p>
           }
           @for (track of tracksFor(group.role); track track.id) {
+            @let hasGlobalEdit = hasManualPhrase(track);
             <article class="track-row-card" [class.selected]="settingsTarget().kind === 'global-track' && selectedTrackId() === track.id">
               <span class="track-row-gradient" aria-hidden="true"></span>
               <div class="track-line" (click)="selectTrack(track.id)">
-                <vc-context-menu [items]="trackContextItems()" (action)="trackContextAction(track.id, $event)"><button type="button" class="track-select" [disabled]="editing()"
-                  title="Select track; middle-click to solo only this track" (mousedown)="preventSelectionScroll($event)" (auxclick)="soloSelection($event, [track.id])"
+                <vc-context-menu [items]="trackContextItems(track)" (action)="trackContextAction(track.id, $event)"><button type="button" class="track-select" [disabled]="editing()"
+                  [vcTooltip]="track.name + '\nMiddle-click to solo only this track'" (mousedown)="preventSelectionScroll($event)" (auxclick)="soloSelection($event, [track.id])"
                   [attr.aria-pressed]="settingsTarget().kind === 'global-track' && selectedTrackId() === track.id">
                   <span>{{ track.name }}</span>
                 </button></vc-context-menu>
@@ -60,34 +69,78 @@
                   <vc-mix-buttons class="track-level" [trackIds]="[track.id]" [label]="track.name" />
                   <button type="button" [disabled]="editing()" [attr.aria-pressed]="track.rerollLocked ?? false"
                     [class.parameter-locks-active]="!track.rerollLocked && !!track.parameterLocks?.length"
-                    [attr.title]="(track.rerollLocked ? 'Unlock reroll for ' : 'Lock reroll for ') + track.name"
+                    [class.global-phrase-edited]="hasGlobalEdit"
+                    [vcTooltip]="(track.rerollLocked ? 'Unlock reroll for ' : 'Lock reroll for ') + track.name + (hasGlobalEdit ? ' · Globally edited phrase' : '')"
                     [attr.aria-label]="(track.rerollLocked ? 'Unlock reroll for ' : 'Lock reroll for ') + track.name"
+                    [attr.aria-description]="hasGlobalEdit ? 'Globally edited phrase' : null"
                     (click)="projects.setTrackRerollLock(track.id, !track.rerollLocked)">🔒︎</button>
-                  <button type="button" [disabled]="editing() || track.rerollLocked" [attr.aria-label]="'Reroll ' + track.name" [title]="'Reroll ' + track.name"
+                  <button type="button" [disabled]="editing() || track.rerollLocked" [attr.aria-label]="'Reroll ' + track.name" [vcTooltip]="'Reroll ' + track.name"
                     (click)="rerollRole(track.role, track.id)">↻</button>
                 </div>
-                @if (track.role === 'drums') {
-                  <vc-menu-select [groups]="drumMenuGroups" [options]="drumSelectOptions()[track.id]" class="track-inline-select track-instrument" [attr.aria-label]="'Percussion instrument ' + track.name"
-                    [selectDefault]="36" [value]="drumPitch(track)" [title]="'Percussion instrument: ' + instrumentName(track)" [disabled]="editing()"
-                    (click)="$event.stopPropagation()" (valueChange)="updateDrumPitch(track, $event)"></vc-menu-select>
-                } @else {
-                  <vc-menu-select [groups]="instrumentMenuGroups" [options]="instrumentSelectOptions()[track.id]" class="track-inline-select track-instrument" [attr.aria-label]="'Instrument ' + track.name"
-                    [selectDefault]="defaultMix[track.role].program" [value]="track.mix.program" [title]="'Instrument: ' + instrumentName(track)" [disabled]="editing()"
-                    (click)="$event.stopPropagation()" (valueChange)="updateInstrument(track, $event)"></vc-menu-select>
-                }
-                <vc-select [options]="channelSelectOptions()" class="track-inline-select track-channel" [attr.aria-label]="'MIDI channel ' + track.name"
-                  [selectDefault]="defaultChannel(track)" [value]="track.midiChannel" [disabled]="editing() || track.role === 'drums'"
-                  [title]="track.role === 'drums' ? 'Percussion uses MIDI channel 10' : 'MIDI channel ' + track.midiChannel"
-                  (click)="$event.stopPropagation()" (valueChange)="updateChannel(track, $event)"></vc-select>
+                <div class="track-routing">
+                  @if (track.role === 'drums') {
+                    <vc-menu-select [groups]="drumMenuGroups" [options]="drumSelectOptions()[track.id]" class="track-inline-select track-instrument" [attr.aria-label]="'Percussion instrument ' + track.name"
+                      [selectDefault]="36" [value]="drumPitch(track)" [vcTooltip]="'Percussion instrument: ' + instrumentName(track)"
+                      (click)="$event.stopPropagation()" (valueChange)="updateDrumPitch(track, $event)"></vc-menu-select>
+                  } @else {
+                    <vc-menu-select [groups]="instrumentMenuGroups" [options]="instrumentSelectOptions()[track.id]" class="track-inline-select track-instrument" [attr.aria-label]="'Instrument ' + track.name"
+                      [selectDefault]="defaultMix[track.role].program" [value]="track.mix.program" [vcTooltip]="'Instrument: ' + instrumentName(track)"
+                      (click)="$event.stopPropagation()" (valueChange)="updateInstrument(track, $event)"></vc-menu-select>
+                  }
+                  @let glides = channelGlides().get(track.midiChannel);
+                  @let pitchGlide = !!glides?.pitch?.length;
+                  @let volumeGlide = !!glides?.volume?.length;
+                  <vc-select [options]="channelSelectOptions()" class="track-inline-select track-channel" [attr.aria-label]="'MIDI channel ' + track.name"
+                    [selectDefault]="defaultChannel(track)" [value]="track.midiChannel" [disabled]="editing() || track.role === 'drums'"
+                    [class.has-pitch-glide]="pitchGlide" [class.has-volume-glide]="volumeGlide"
+                    [vcTooltip]="channelTooltip(track, pitchGlide, volumeGlide)"
+                    (click)="$event.stopPropagation()" (valueChange)="updateChannel(track, $event)"></vc-select>
+                  <div class="track-routing-details">
+                    @if (track.role !== 'drums') {
+                      @if (toneProfiles().get(track.mix.program); as profile) {
+                        @let overrides = track.instrumentTone?.soundbankName === profile.soundbankName ? track.instrumentTone : undefined;
+                        <div class="track-instrument-tone" role="group" [attr.aria-label]="'Instrument tone ' + track.name" (click)="$event.stopPropagation()">
+                          @for (control of profile.controls; track control.id) {
+                            @let value = overrides?.[control.key] ?? control.defaultValue;
+                            <vc-compact-knob [letter]="control.label[0]" [label]="control.label + ' ' + track.name" [unit]="control.unit"
+                              [value]="value" [minimum]="0" [maximum]="control.key === 'sustainPercent' && control.defaultValue <= 100 && value <= 100 ? 100 : control.maximum"
+                              [logarithmicTime]="control.unit === ' ms'" [defaultValue]="control.defaultValue"
+                              [defaultDisplay]="{ active: overrides?.[control.key] === undefined, text: control.defaultText, varied: control.varied }"
+                              (defaultRequested)="updateInstrumentTone(track, profile.soundbankName, control.key, undefined)"
+                              (valueCommit)="updateInstrumentTone(track, profile.soundbankName, control.key, control.varied || $event !== control.defaultValue ? $event : undefined)" />
+                          }
+                        </div>
+                      }
+                    }
+                    <div class="track-voice-routing">
+                      <vc-select [options]="voiceModeOptions" class="track-inline-select track-voice-mode" [attr.aria-label]="'Voice mode ' + track.name"
+                        [value]="track.voiceMode ?? 'poly'" selectDefault="poly" [disabled]="editing()"
+                        vcTooltip="Poly plays chords. Mono plays one note at a time. Legato keeps one voice through overlapping notes."
+                        (click)="$event.stopPropagation()" (valueChange)="updateVoiceMode(track, $event)" />
+                      <div class="track-glide-slot">
+                        @if (track.voiceMode && track.voiceMode !== 'poly') {
+                          <vc-compact-knob [pill]="true" [label]="'Glide time ' + track.name" unit=" ms" description="Pitch transition duration. Zero switches pitch immediately."
+                            [value]="track.glideMs ?? 0" [minimum]="0" [maximum]="maximumGlide" [defaultValue]="0" [disabled]="editing()"
+                            (click)="$event.stopPropagation()" (valueCommit)="projects.updateTrack(track.id, { glideMs: $event })" />
+                        }
+                      </div>
+                    </div>
+                  </div>
+                </div>
                 <div class="track-mix-controls" (click)="$event.stopPropagation()">
                   <vc-compact-knob [mini]="true" [showValueBelow]="true" [label]="'Pan ' + track.name" [defaultValue]="0"
                     [value]="track.mix.panPercent" [minimum]="-100" [maximum]="100" valueFormat="pan"
-                    (valuePreview)="previewTrackMix(track.id, 'panPercent', $event)"
-                    (valueCommit)="updateTrackMix(track.id, 'panPercent', $event)" />
+                    [valueToggle]="track.role === 'drums' && preferences.drumRerollMode() === 'kit' ? {
+                      pressed: drumPanIsAutomatic(track), label: 'Auto pan ' + track.name, disabled: editing(),
+                      tooltip: 'Toggle automatic pan on Kit rerolls. Editing the pan holds it in place.'
+                    } : null"
+                    (valueToggleChange)="projects.setDrumPanAutomatic(track.id, $event)"
+                    (valuePreview)="previewTrackPan(track.id, $event)"
+                    (valueCommit)="updateTrackPan(track.id, $event)" />
                   <vc-compact-knob [mini]="true" [showValueBelow]="true" [label]="'Volume ' + track.name" [defaultValue]="100"
                     [value]="track.mix.volumePercent" [minimum]="0" [maximum]="maximumVolume" [step]="0.1" valueFormat="decibels"
-                    (valuePreview)="previewTrackMix(track.id, 'volumePercent', $event)"
-                    (valueCommit)="updateTrackMix(track.id, 'volumePercent', $event)" />
+                    (valuePreview)="playback.updateTrackVolume(track.id, $event)"
+                    (valueCommit)="updateTrackVolume(track.id, $event)" />
                 </div>
               </div>
 
@@ -96,24 +149,54 @@
         </section>
       }
     </div>
+    <section class="track-group all-role-group" aria-label="All roles">
+      <header class="group-heading">
+        <button type="button" class="group-select all-role-label" aria-label="All roles" [vcTooltip]="(allRoleExpanded() ? 'Collapse' : 'Expand') + ' all-role settings'"
+          [attr.aria-expanded]="allRoleExpanded()" (click)="allRoleExpanded.update(toggleBoolean)"><span class="group-role-icon all-role-icon" aria-hidden="true">🛠︎</span></button>
+        <vc-mix-buttons class="group-mix-controls" [trackIds]="allTrackIds()" label="all tracks" [allowExclusive]="false" />
+        <div class="all-role-level">
+          <vc-compact-knob class="master-volume" [mini]="true" [showValueInline]="true" label="Master volume" [defaultValue]="100"
+            [value]="project().masterVolumePercent ?? 100" [minimum]="0" [maximum]="maximumVolume" [step]="0.1" valueFormat="decibels"
+            (valuePreview)="previewMasterVolume($event)" (valueCommit)="updateMasterVolume($event)" />
+        </div>
+        <button type="button" class="add-track-button vc-button" aria-label="Reroll all tracks"
+          vcTooltip="Reroll unlocked tracks in roles with On Compose enabled · Shift+click: all roles, overriding role toggles"
+          [disabled]="editing() || !canRerollAll()" (click)="rerollAll(false, $event.shiftKey)">↻</button>
+        <button type="button" class="add-track-button vc-button" aria-label="Reroll all instruments"
+          vcTooltip="Reroll unlocked instruments in roles with Randomize instruments enabled · Shift+click: all roles"
+          [disabled]="editing() || !canRerollAll()" (click)="rerollAll(true, $event.shiftKey)">♪</button>
+        <vc-context-menu [items]="presetContextItems('all')" (action)="loadQuickPreset('all', $event)">
+          <button type="button" class="add-track-button vc-button" [disabled]="editing()" aria-label="All roles preset manager"
+            (contextmenu)="refreshQuickPresets($event)" vcTooltip="Manage multi-role presets · Right-click for quick presets · Shift+right-click to invert Replace"
+            aria-haspopup="dialog" (click)="openTrackPresets('all')">☰</button>
+        </vc-context-menu>
+        <button type="button" class="collapse-group-button vc-button" [attr.aria-expanded]="allRoleExpanded()"
+          [attr.aria-label]="(allRoleExpanded() ? 'Collapse' : 'Expand') + ' all-role settings'"
+          (click)="allRoleExpanded.update(toggleBoolean)">{{ allRoleExpanded() ? '▵' : '›' }}</button>
+      </header>
+      @if (allRoleExpanded()) { <div class="all-role-settings" aria-label="All-role settings"></div> }
+      @if (allRoleMessage()) { <p class="generation-status" role="status">{{ allRoleMessage() }}</p> }
+    </section>
   </aside>
 
   <main class="song-canvas" [class.editing]="editing()" [class.settings-in-inspector]="usePartSettingsInspector()" [class.group-track-settings]="showGroupTrackSettings()">
     @defer (when editing()) {
     @if (editing()) {
-      <vc-edit-workspace #phraseEditor [initialNoteId]="editingNoteId()" [sectionId]="editSectionId()" [phraseStartBeat]="editPhraseOffset()"
+      <vc-edit-workspace #phraseEditor [initialNoteId]="editingNoteId()" [initialNoteBeat]="editNoteBeat()" [sectionId]="editSectionId()"
         [phraseLength]="editPhraseLength()" (applied)="closeEditor()" (cancelled)="closeEditor()" />
     }
     }
-      <vc-arrangement-overview [project]="project()"
+      <vc-arrangement-overview [project]="projects.projectWithoutVolumeChanges()"
         [sectionHarmony]="sectionHarmony()"
         [loopRange]="loopRange()"
         [settingsTarget]="settingsTarget()"
+        [rolePresetItems]="rolePresetItems()"
         [selectedSectionIds]="selectedSectionIds()" [selectedTrackId]="selectedTrackId()" [playheadPercent]="playheadPercent()"
         (groupSelected)="selectRole($event)"
         (sectionAddRequested)="addSection($event)"
         (tracksChangeRequested)="changeOverviewTracks($event)"
         (phraseCopyRequested)="projects.copyArrangementPhrase($event)"
+        (rolePresetRequested)="loadRoleCellPreset($event)"
         (sectionDuplicateRequested)="duplicateSection($event)"
         (sectionRemoveRequested)="removeSection($event)"
         (randomizeRequested)="randomizeArrangement()"
@@ -159,13 +242,13 @@
             }
             @if (editableScopes().length || preferences.editingQuickSettings()) {
               @if (preferences.editingQuickSettings()) {
-                <button type="button" class="part-inspector-link" [disabled]="!editableScopes().length" (click)="preferences.resetQuickSettings(partRole())">Reset to default</button>
+                <button type="button" class="part-inspector-link vc-button" [disabled]="!editableScopes().length" (click)="preferences.resetQuickSettings(partRole())">Reset to default</button>
               }
-              <button type="button" class="part-inspector-link" [attr.aria-pressed]="preferences.editingQuickSettings()" (click)="toggleQuickSettingsEdit()">{{ preferences.editingQuickSettings() ? 'Save quick settings' : 'Edit quick settings' }}</button>
+              <button type="button" class="part-inspector-link vc-button" [attr.aria-pressed]="preferences.editingQuickSettings()" (click)="toggleQuickSettingsEdit()">{{ preferences.editingQuickSettings() ? 'Save quick settings' : 'Edit quick settings' }}</button>
             }
-            <button type="button" class="part-panel-toggle" [disabled]="preferences.editingQuickSettings()" [attr.aria-expanded]="partPanelExpanded()"
+            <button type="button" class="part-panel-toggle vc-button" [disabled]="preferences.editingQuickSettings()" [attr.aria-expanded]="partPanelExpanded()"
               [attr.aria-label]="(partPanelExpanded() ? 'Collapse ' : 'Expand ') + partPanelLabel()"
-              [title]="(partPanelExpanded() ? 'Collapse ' : 'Expand ') + partPanelLabel()"
+              [vcTooltip]="(partPanelExpanded() ? 'Collapse ' : 'Expand ') + partPanelLabel()"
               aria-controls="part-settings-content" (click)="partPanelExpanded.set(!partPanelExpanded())">
               <span aria-hidden="true">{{ partPanelExpanded() ? '▵' : '›' }}</span>
             </button>
@@ -190,13 +273,13 @@
                 <section class="group-track-settings-row" [attr.data-track-id]="item.track.id" [attr.aria-label]="item.track.name + ' quick settings'">
                   <span class="group-track-settings-order">{{ $index + 1 }}</span>
                   @if (partEditErrorFor(item.scope); as error) { <span class="channel-warning" role="status">{{ error }}</span> }
-                  <vc-part-settings-editor [scope]="item.scope" [role]="item.track.role" [values]="item.values" [melodyHits]="melodyRhythmHits(item.scope)" [advanced]="false" [showGroupTitles]="false" [local]="!!localPartTarget()" [overriddenKeys]="item.overriddenKeys"
+                  <vc-part-settings-editor [scope]="item.scope" [advanced]="false" [showGroupTitles]="false"
                     (settingsChanged)="editPartSettings(item.scope, $event)" (inheritRequested)="resetPartSettings(item.scope, $event)" />
                 </section>
               }
             } @else {
             @for (item of editableScopes(); track item.key) {
-              <vc-part-settings-editor [scope]="item.scope" [role]="partRole()" [values]="partValues()" [melodyHits]="melodyRhythmHits(item.scope)" [advanced]="false" [showGroupTitles]="false" [local]="!!localPartTarget()" [overriddenKeys]="overriddenKeys()"
+              <vc-part-settings-editor [scope]="item.scope" [advanced]="false" [showGroupTitles]="false"
                 (settingsChanged)="editPartSettings(item.scope, $event)" (inheritRequested)="resetPartSettings(item.scope, $event)" />
             }
             }
@@ -216,7 +299,7 @@
                 @for (group of roles; track group.role) {
                   <button type="button" [class.active]="displayedRoles().has(group.role)"
                     [attr.aria-pressed]="displayedRoles().has(group.role)" [attr.aria-label]="group.name"
-                    [title]="group.name + ' — Middle-click to solo/reset'" (click)="toggleScoreRole(group.role)"
+                    [vcTooltip]="group.name + ' — Middle-click to solo/reset'" (click)="toggleScoreRole(group.role)"
                     (mousedown)="$event.button === 1 && $event.preventDefault()"
                     (auxclick)="soloScoreRole($event, group.role)"><i class="role-dot" [class]="group.role" aria-hidden="true"></i></button>
                 }
@@ -240,11 +323,11 @@
                         <span class="score-chord-slot" [style.left.px]="slot.left" [style.width.px]="slot.width" [style.--chord-hue]="slot.chord.hue"
                           [attr.data-start-beat]="slot.startBeat" [attr.data-end-beat]="slot.endBeat">
                           @if (slot.measureRange) {
-                            <span class="score-section-measure" [title]="slot.measureRange">
+                            <span class="score-section-measure" [vcTooltip]="slot.measureRange" vcTooltipInstant>
                               <span class="measure-range">{{ slot.measureRange }}</span><span class="measure-end">{{ slot.endMeasure }}</span>
                             </span>
                           }
-                          <span class="score-chord-label" [title]="slot.chord.label" [attr.data-short]="slot.chord.label.slice(0, 1) + '...'"><span class="score-chord-name">{{ slot.chord.label }}</span></span>
+                          <span class="score-chord-label" [vcTooltip]="slot.chord.label" vcTooltipInstant [attr.data-short]="slot.chord.label.slice(0, 1) + '...'"><span class="score-chord-name">{{ slot.chord.label }}</span></span>
                         </span>
                         <i class="score-header-separator" [class.section-end]="slot.sectionEnd" [style.left.px]="slot.endX"
                           [style.--chord-hue]="slot.chord.hue" [attr.data-beat]="slot.endBeat" aria-hidden="true"></i>
@@ -260,17 +343,21 @@
             </div>
               <div class="score-track-lanes">
                 <vc-score-canvas [drumSlots]="project().drumSlots" [tracks]="scoreTracks()" [notes]="canvasNotes()" [sections]="timelineSections()"
+                  [overviewNotePitchBounds]="overviewNotePitchBounds()" [trackGlides]="scoreTrackGlides()"
                   [ghostNotes]="ghostNotes()"
                   [chordBoundaries]="scoreChordBoundaries()"
+                  [soundingDrums]="editor()?.selectedPart() === 'drums'" [soundingPitches]="editor()?.soundingPitches() ?? []" [recordingPitches]="editor()?.recordingPitches() ?? []" [keyboardLabels]="editor()?.keyboardLabels() ?? []"
                   [notesReady]="!editing() || (editor()?.draftReady() ?? false)"
-                  [totalBeats]="scoreTimelineBeats()" [timelineStartBeat]="scoreTimelineBounds().startBeat" [playheadPercent]="scorePlayheadPercent()" [selectedTrackId]="selectedTrackId()"
+                  [totalBeats]="scoreTimelineBeats()" [timelineStartBeat]="scoreTimelineBounds().startBeat" [playheadPercent]="scorePlayheadPercent()" [playheadFlashing]="scorePlayheadFlashing()" [selectedTrackId]="selectedTrackId()"
                   [sectionFocus]="scoreSectionFocus()" (viewportChanged)="scoreViewport.set($event)"
                   (seekRequested)="seek($event)"
                   (trackAddRequested)="addScoreTrack($event)"
                   [canRemoveTrack]="project().tracks.length > 1" (noteRemoveRequested)="removeScoreTrack($event)"
-                  [hiddenTrackIds]="editing() ? editingHiddenTracks : hiddenTracks()" [editable]="editing()" [editBounds]="editing() ? scoreSectionFocus() : null" [velocityVisible]="editing()"
+                  [hiddenTrackIds]="editing() ? editingHiddenTracks : hiddenTracks()" [editable]="editing()" [editBounds]="editing() ? scoreEditBounds() : null" [velocityVisible]="editing()"
+                  [glideLane]="editor()?.glideLane() ?? null" [glideCurves]="editor()?.glideCurves()" [glideOrigin]="editStartBeat()"
+                  [glideReference]="glideReference()" [glideDisabled]="!editor()?.canDrawGlides()" (glideStroke)="editor()?.drawGlide($event)"
                   (noteSelected)="canvasNoteSelected($event)" (noteTrackSelected)="selectNoteTrack($event)" (noteChanged)="canvasNoteChanged($event)"
-                  [selectedNoteIds]="editor()?.selectedNoteIds() ?? []" [snapBeats]="editor()?.snapBeats() ?? 0.25" [placementDuration]="editor()?.placementDuration ?? 0.5"
+                  [selectedNoteIds]="editor()?.canvasSelectedNoteIds() ?? []" [snapBeats]="editor()?.snapBeats() ?? 0.25" [placementDuration]="editor()?.placementDuration ?? 0.5"
                   [snapToScale]="editor()?.snapToScale() ?? true" [scalePitchClasses]="editor()?.scalePitchClasses() ?? []"
                   (selectionChanged)="editor()?.selectNotes($event)" (notesChanged)="canvasNotesChanged($event)"
                   (splitRequested)="canvasSplit($event)" (deleteRequested)="canvasDelete($event)"
@@ -280,21 +367,42 @@
           </div>
         </div>
         @if (editing()) {
+        @if (editor(); as edit) {
+          <div class="score-lane-controls" role="group" aria-label="Phrase lanes">
+            <vc-select id="phrase-lane" aria-label="Phrase lane" [options]="edit.laneOptions"
+              [value]="edit.lane()" (valueChange)="edit.setLane($event)" />
+            @if (edit.glideLane(); as lane) {
+              <button type="button" class="vc-button" [disabled]="!edit.canDrawGlides()" (click)="edit.addGlideRamp(true)"
+                vcTooltip="Add a rising glide across selected notes or the phrase">{{ lane === 'pitch' ? 'Bend up' : 'Fade in' }}</button>
+              <button type="button" class="vc-button" [disabled]="!edit.canDrawGlides()" (click)="edit.addGlideRamp(false)"
+                vcTooltip="Add a falling glide across selected notes or the phrase">{{ lane === 'pitch' ? 'Bend down' : 'Fade out' }}</button>
+              <button type="button" class="vc-button" [disabled]="!edit.canDrawGlides() || !edit.laneSegments().length"
+                (click)="edit.clearGlideLane()">Clear lane</button>
+              <span class="score-lane-hint">MIDI ch. {{ edit.glideTrack()?.midiChannel }} · Drag to draw</span>
+              @if (glideReference()) {
+                <span class="score-lane-hint glide-legend">
+                  <span class="glide-legend-ghost">Other phrases</span><span class="glide-legend-output">Channel output</span>
+                </span>
+              }
+            }
+          </div>
+        }
         <footer class="score-display-header" aria-label="Score edit actions">
-            <button type="button" class="export-phrase" [disabled]="!editor()?.draftReady()"
-              title="Download the current phrase as a MIDI file, including unapplied edits."
+            <button type="button" class="export-phrase vc-button" [disabled]="!editor()?.draftReady()"
+              vcTooltip="Download the current phrase as a MIDI file, including unapplied edits."
               (click)="editor()?.exportPhrase()">Export Phrase</button>
             <vc-compact-knob label="Transpose phrase" description="Transpose the whole phrase freely in semitones" unit=" st"
               [mini]="true" [hoverLabelOnly]="true" [minimum]="-36" [maximum]="36" [defaultValue]="0"
               [value]="editor()?.freeTranspose() ?? 0" (valueCommit)="editor()?.transposePhrase($event)" />
-            <button type="button" title="Undo. Shortcuts: Settings > Shortcuts." [disabled]="!editor()?.canUndo()" (click)="editor()?.undo()">Undo phrase</button>
-            <button type="button" title="Redo. Shortcuts: Settings > Shortcuts." [disabled]="!editor()?.canRedo()" (click)="editor()?.redo()">Redo phrase</button>
-            <button type="button" (click)="editor()?.cancelChanges()">Cancel</button>
+            <button class="vc-button" type="button" vcTooltip="Undo. Shortcuts: Settings > Shortcuts." [disabled]="!editor()?.canUndo()" (click)="editor()?.undo()">Undo phrase</button>
+            <button class="vc-button" type="button" vcTooltip="Redo. Shortcuts: Settings > Shortcuts." [disabled]="!editor()?.canRedo()" (click)="editor()?.redo()">Redo phrase</button>
+            <button class="vc-button" type="button" (click)="editor()?.cancelChanges()">Cancel</button>
             @if (editor(); as edit) {
-              <button type="button" [disabled]="selectedPart() === 'drums'" [class.active]="edit.snapToScale() && selectedPart() !== 'drums'" [attr.aria-pressed]="edit.snapToScale()" aria-label="Snap to scale/key" title="Snap pitch edits to the current key and scale" (click)="edit.snapToScale.update(toggleBoolean)">Snap to scale/key</button>
+              <vc-select aria-label="Harmony snapping" [disabled]="selectedPart() === 'drums'" [options]="edit.harmonySnappingOptions"
+                [value]="edit.harmonySnapping()" selectDefault="global" (valueChange)="edit.setHarmonySnapping($event)" />
             }
-            <button type="button" (click)="editor()?.applyLocalChanges()" [disabled]="!editSectionId() || !editor()?.hasChanges()">Local Apply</button>
-            <button type="button" [class.active]="editor()?.hasChanges()" [disabled]="!editor()?.hasChanges()" (click)="editor()?.applyChanges()">Apply</button>
+            <button class="vc-button" type="button" (click)="editor()?.applyLocalChanges()" [disabled]="!editSectionId() || !editor()?.hasChanges()">Local Apply</button>
+            <button class="vc-button" type="button" [class.active]="editor()?.hasChanges()" [disabled]="!editor()?.hasChanges()" (click)="editor()?.applyChanges()">Apply</button>
         </footer>
         }
       </section>
@@ -324,10 +432,10 @@
         <ng-container [ngTemplateOutlet]="groupTrackToggle" />
       }
       @if (settingsTarget().kind === 'arrangement' || 'sectionId' in settingsTarget()) {
-        <button type="button" class="restore-track-button inspector-variations" (click)="openArrangementVariations()" aria-label="Inspect selected arrangement variations">Variations…</button>
+        <button type="button" class="restore-track-button inspector-variations vc-button" (click)="openArrangementVariations()" aria-label="Inspect selected arrangement variations">Variations…</button>
       }
       @if (usePartSettingsInspector() && preferences.editingQuickSettings()) {
-        <button type="button" class="part-inspector-link" (click)="toggleQuickSettingsEdit()">Save quick settings</button>
+        <button type="button" class="part-inspector-link vc-button" (click)="toggleQuickSettingsEdit()">Save quick settings</button>
       }
 
       @if (localPartTarget()) {
@@ -339,7 +447,7 @@
           @if (trackExceptionCount()) { <span>{{ trackExceptionCount() }} track exception(s) remain active.</span> }
           @if (manualTrackNames() && partGenerationAvailable()) { <span>Some controls are not available for manual phrases: {{ manualTrackNames() }}.</span> }
           @for (item of editableScopes(); track item.key) {
-            <vc-part-settings-editor [scope]="item.scope" [role]="partRole()" [values]="partValues()" [melodyHits]="melodyRhythmHits(item.scope)" [inspectorOnly]="!usePartSettingsInspector()" [local]="true" [overriddenKeys]="overriddenKeys()"
+            <vc-part-settings-editor [scope]="item.scope" [inspectorOnly]="!usePartSettingsInspector()"
               (settingsChanged)="editPartSettings(item.scope, $event)" (inheritRequested)="resetPartSettings(item.scope, $event)" />
           }
           @if (settingsTarget().kind === 'section-role') {
@@ -358,10 +466,10 @@
                 <vc-compact-toggle [attr.data-control-role]="track.role" label="Include in this section"
                   [description]="'Include ' + track.name + ' in the selected section.'"
                   [active]="contextTrackPresent(track)" (toggled)="toggleContextTrackPresence(track)" />
-                <button type="button" class="restore-track-button" (click)="selectTrack(track.id)">Edit global track settings</button>
-                <button type="button" class="restore-track-button" (click)="openTrackEditor(track.id)">Edit notes for entire track</button>
+                <button type="button" class="restore-track-button vc-button" (click)="selectTrack(track.id)">Edit global track settings</button>
+                <button type="button" class="restore-track-button vc-button" (click)="openTrackEditor(track.id)">Edit notes for entire track</button>
                 @if (track.editedPhrase && generationAvailable[track.role]) {
-                  <button type="button" class="restore-track-button" (click)="projects.clearTrackPhrase(track.id)">Restore generated notes for entire track</button>
+                  <button type="button" class="restore-track-button vc-button" (click)="projects.clearTrackPhrase(track.id)">Restore generated notes for entire track</button>
                 }
               </section>
             }
@@ -387,20 +495,20 @@
             <span class="section-beat-count">{{ selectedSectionBeats() }} beats</span>
           </div>
           <div class="section-actions">
-            <button type="button" (click)="moveSection(-1)" [disabled]="selectedSectionIndex() <= 0" aria-label="Move section earlier">↑</button>
-            <button type="button" (click)="moveSection(1)" [disabled]="selectedSectionIndex() >= project().arrangement.length - 1" aria-label="Move section later">↓</button>
-            <button type="button" (click)="duplicateSection()" [disabled]="project().arrangement.length >= 32 || totalMeasures() + section.measures > 128">Duplicate</button>
-            <button type="button" class="remove-track" (click)="removeSection()" [disabled]="project().arrangement.length <= 1">Remove</button>
+            <button class="vc-button" type="button" (click)="moveSection(-1)" [disabled]="selectedSectionIndex() <= 0" aria-label="Move section earlier">↑</button>
+            <button class="vc-button" type="button" (click)="moveSection(1)" [disabled]="selectedSectionIndex() >= project().arrangement.length - 1" aria-label="Move section later">↓</button>
+            <button class="vc-button" type="button" (click)="duplicateSection()" [disabled]="project().arrangement.length >= 32 || totalMeasures() + section.measures > 128">Duplicate</button>
+            <button type="button" class="remove-track vc-button" (click)="removeSection()" [disabled]="project().arrangement.length <= 1">Remove</button>
           </div>
           <vc-section-context-editor [section]="section" />
           <div class="section-track-controls">
             <div class="inspector-section-heading"><p class="eyebrow">TRACKS IN SECTION</p>
-              <button type="button" (click)="randomizeSectionPresence(section)">Reroll</button>
+              <button type="button" class="vc-button" (click)="randomizeSectionPresence(section)">Reroll</button>
             </div>
             <div class="section-presence-columns">
               @for (group of roles; track group.role) {
                 <div class="section-presence-role" [attr.data-control-role]="group.role" [attr.aria-label]="group.name + ' presence'">
-                  <span class="presence-role-heading" [title]="group.name">{{ group.name }}</span>
+                  <span class="presence-role-heading" [vcTooltip]="group.name">{{ group.name }}</span>
                   @for (track of tracksFor(group.role); track track.id) {
                     <vc-compact-toggle [label]="track.name" [description]="'Include ' + track.name + ' in this section.'"
                       [active]="trackPresent(section, track)" (toggled)="toggleArrangementTrack(section.id, track.id, !trackPresent(section, track))" />
@@ -418,13 +526,14 @@
             <label class="track-name-field"><input aria-label="Track name" [value]="selectedTrack().name" maxlength="48" (change)="updateTrackName($event)" /></label>
             @if (hasChannelCollision()) { <span class="channel-warning" role="status">Another track also uses channel {{ selectedTrack().midiChannel }}.</span> }
             <div class="track-actions" aria-label="Track actions">
-              <button type="button" (click)="openTrackEditor(selectedTrack().id)">Edit notes</button>
-              <button type="button" (click)="duplicateTrack(selectedTrack().id)">Duplicate</button>
-              <button type="button" [disabled]="!canMoveTrack(selectedTrack().id, -1)" (click)="reorderTrack(selectedTrack().id, -1)" aria-label="Move track up">↑</button>
-              <button type="button" [disabled]="!canMoveTrack(selectedTrack().id, 1)" (click)="reorderTrack(selectedTrack().id, 1)" aria-label="Move track down">↓</button>
-              @if (canRemoveTrack(selectedTrack().id)) { <button type="button" class="remove-track" (click)="removeTrack(selectedTrack().id)">Remove</button> }
+              <button class="vc-button" type="button" (click)="openTrackEditor(selectedTrack().id)">Edit notes</button>
+              @if (hasManualPhrase(selectedTrack()) && partGenerationAvailable()) {
+                <button class="vc-button" type="button" vcTooltip="Restore generated notes for this track" (click)="restoreTrackPhrase()">Restore</button>
+              }
+              <button class="vc-button" type="button" [disabled]="!canMoveTrack(selectedTrack().id, -1)" (click)="reorderTrack(selectedTrack().id, -1)" aria-label="Move track up">↑</button>
+              <button class="vc-button" type="button" [disabled]="!canMoveTrack(selectedTrack().id, 1)" (click)="reorderTrack(selectedTrack().id, 1)" aria-label="Move track down">↓</button>
+              @if (canRemoveTrack(selectedTrack().id)) { <button type="button" class="remove-track vc-button" (click)="removeTrack(selectedTrack().id)">Remove</button> }
             </div>
-            @if (selectedTrack().editedPhrase && partGenerationAvailable()) { <button type="button" class="restore-track-button" (click)="restoreTrackPhrase()">Restore generated notes</button> }
           }
         </div>
 
@@ -432,7 +541,7 @@
           @if (!partGenerationAvailable()) { <span class="part-inheritance">Automatic melody generation is not available yet. Add notes with Edit notes.</span> }
           @if (partEditError()) { <span class="channel-warning" role="status">{{ partEditError() }}</span> }
           @for (item of editableScopes(); track item.key) {
-            <vc-part-settings-editor [scope]="item.scope" [role]="partRole()" [values]="partValues()" [melodyHits]="melodyRhythmHits(item.scope)" [inspectorOnly]="!usePartSettingsInspector()"
+            <vc-part-settings-editor [scope]="item.scope" [inspectorOnly]="!usePartSettingsInspector()"
               (settingsChanged)="editPartSettings(item.scope, $event)" />
           }
         </section>
@@ -443,7 +552,7 @@
 </section>
 
 <ng-template #groupTrackToggle>
-  <button type="button" class="group-track-toggle" [attr.aria-pressed]="showGroupTrackSettings()"
-    aria-label="Show individual track quick settings" title="Toggle individual track quick settings"
+  <button type="button" class="group-track-toggle vc-button" [attr.aria-pressed]="showGroupTrackSettings()"
+    aria-label="Show individual track quick settings" vcTooltip="Toggle individual track quick settings"
     aria-controls="part-settings-content" (click)="toggleGroupTrackSettings()">?</button>
 </ng-template>

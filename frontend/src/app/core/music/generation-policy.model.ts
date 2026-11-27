@@ -1,4 +1,5 @@
 import type { ArrangedPart } from './part-role';
+import type { DrumRerollStyleId } from './drum-reroll-styles';
 
 export type InstrumentPool = 'AUTO' | 'ALL' | 'MELODY' | 'BASS' | 'CHORD' | 'PLUCK' | 'LONG_PAD' | 'DRUM' | 'DRUM_FULL' | 'DRUM_ACOUSTIC' | 'DRUM_HAND';
 
@@ -59,6 +60,12 @@ export interface ChordGenerationPolicy extends SeedGenerationPolicy {
 }
 
 export interface DrumGenerationPolicy extends SeedGenerationPolicy {
+  readonly rerollStyle?: DrumRerollStyleId;
+  readonly density?: number;
+  readonly stereoWidth?: number;
+  readonly experiment?: number;
+  readonly layering?: number;
+  readonly ring?: number;
   readonly dynamicChance?: number;
   readonly overrandomizeChance?: number;
   readonly melodyChance?: number;
@@ -70,6 +77,8 @@ export interface DrumGenerationPolicy extends SeedGenerationPolicy {
   readonly hitsMultiplier: '1' | '1/2' | '3/4' | '3/2' | '2';
   readonly shiftChance: number;
 }
+
+export const DEFAULT_DRUM_KIT_POLICY = Object.freeze({ density: 45, stereoWidth: 55, experiment: 20, layering: 25, ring: 25 });
 
 export interface MelodyGenerationPolicy extends SeedGenerationPolicy {
   readonly onCompose?: boolean;

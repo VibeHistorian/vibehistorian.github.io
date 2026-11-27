@@ -1,7 +1,9 @@
 import type { PhraseNote } from './phrase-note';
+import type { TrackGlides } from './phrase-glides';
 
 export type PhraseDragMode = 'move' | 'start' | 'duration' | 'pitch' | 'velocity';
 const clamp = (value: number, low: number, high: number) => Math.max(low, Math.min(high, value));
+const MIN_DRAG_DURATION = 0.05;
 
 export function snapMidiToScale(midi: number, pitchClasses: readonly number[]): number {
   const pitch = clamp(Math.round(midi), 0, 127);
@@ -25,12 +27,11 @@ export function phraseNotesEqual(left: readonly PhraseNote[], right: readonly Ph
 export function dragPhraseNotes(notes: readonly PhraseNote[], mode: PhraseDragMode, beats: number,
   pitch: number, velocity: number, start: number, end: number): PhraseNote[] {
   if (!notes.length) return [];
-  const minimum = 0.05;
   if (mode === 'move') beats = clamp(beats, Math.max(...notes.map(n => start - n.startBeat)),
     Math.min(...notes.map(n => end - n.startBeat - n.durationBeats)));
   if (mode === 'start') beats = clamp(beats, Math.max(...notes.map(n => start - n.startBeat)),
-    Math.min(...notes.map(n => n.durationBeats - minimum)));
-  if (mode === 'duration') beats = clamp(beats, Math.max(...notes.map(n => minimum - n.durationBeats)),
+    Math.min(...notes.map(n => n.durationBeats - MIN_DRAG_DURATION)));
+  if (mode === 'duration') beats = clamp(beats, Math.max(...notes.map(n => MIN_DRAG_DURATION - n.durationBeats)),
     Math.min(...notes.map(n => end - n.startBeat - n.durationBeats)));
   pitch = clamp(pitch, -Math.min(...notes.map(n => n.midi)), 127 - Math.max(...notes.map(n => n.midi)));
   velocity = clamp(velocity, 1 - Math.min(...notes.map(n => n.velocity)), 127 - Math.max(...notes.map(n => n.velocity)));
@@ -42,12 +43,41 @@ export function dragPhraseNotes(notes: readonly PhraseNote[], mode: PhraseDragMo
   }));
 }
 
+/** Taper the dragged note's velocity change to zero at the opposite onset. */
+export function scalePhraseVelocities(notes: readonly PhraseNote[], edge: PhraseNote, anchor: number, delta: number): readonly PhraseNote[] {
+  const span = edge.startBeat - anchor;
+  const change = clamp(edge.velocity + delta, 1, 127) - edge.velocity;
+  if (!span || !change) return notes;
+  return notes.map(note => {
+    const weight = (note.startBeat - anchor) / span;
+    const velocity = clamp(Math.round(note.velocity + change * weight), 1, 127);
+    return velocity === note.velocity ? note : { ...note, velocity };
+  });
+}
+
+/** Stretch around the opposite selection edge, keeping the same scale factor for every note. */
+export function scalePhraseNotes(notes: readonly PhraseNote[], anchor: number, edge: number, target: number,
+  start: number, end: number): readonly PhraseNote[] {
+  const span = edge - anchor;
+  if (!span || target === edge || anchor < start || anchor > end) return notes;
+  const minimumFactor = Math.min(1, MIN_DRAG_DURATION / Math.abs(span));
+  const maximumFactor = ((span < 0 ? start : end) - anchor) / span;
+  if (maximumFactor < minimumFactor) return notes;
+  const factor = clamp((target - anchor) / span, minimumFactor, maximumFactor);
+  if (factor === 1) return notes;
+  return notes.map(note => {
+    const startBeat = Math.max(start, anchor + (note.startBeat - anchor) * factor);
+    return { ...note, startBeat, durationBeats: Math.min(note.durationBeats * factor, end - startBeat) };
+  });
+}
+
 export interface PhraseEditSnapshot<T extends PhraseNote = PhraseNote> {
   readonly notes: readonly T[];
   readonly selection: readonly string[];
   readonly restore: boolean;
   readonly phraseTranspose?: number;
   readonly restoredTrackIds?: readonly string[];
+  readonly glides?: TrackGlides;
 }
 
 /** Draft history is independent of project history; a completed gesture records once. */
@@ -60,7 +90,8 @@ export class PhraseEditHistory<T extends PhraseNote = PhraseNote> {
   record(snapshot: PhraseEditSnapshot<T>): void {
     const current = this.entries[this.index];
     if (current && current.restore === snapshot.restore && (current.phraseTranspose ?? 0) === (snapshot.phraseTranspose ?? 0) && JSON.stringify(current.restoredTrackIds) === JSON.stringify(snapshot.restoredTrackIds)
-      && JSON.stringify(current.notes) === JSON.stringify(snapshot.notes)) return;
+      && JSON.stringify(current.notes) === JSON.stringify(snapshot.notes)
+      && JSON.stringify(current.glides) === JSON.stringify(snapshot.glides)) return;
     this.entries = this.entries.slice(0, this.index + 1);
     this.entries.push(this.copy(snapshot));
     this.index++;
@@ -69,6 +100,7 @@ export class PhraseEditHistory<T extends PhraseNote = PhraseNote> {
   redo(): PhraseEditSnapshot<T> | undefined { return this.canRedo ? this.copy(this.entries[++this.index]) : undefined; }
   private copy(snapshot: PhraseEditSnapshot<T>): PhraseEditSnapshot<T> {
     return { phraseTranspose: snapshot.phraseTranspose, notes: snapshot.notes.map(n => ({ ...n })), selection: [...snapshot.selection], restore: snapshot.restore,
-      ...(snapshot.restoredTrackIds ? { restoredTrackIds: [...snapshot.restoredTrackIds] } : {}) };
+      ...(snapshot.restoredTrackIds ? { restoredTrackIds: [...snapshot.restoredTrackIds] } : {}),
+      ...(snapshot.glides ? { glides: snapshot.glides } : {}) };
   }
 }

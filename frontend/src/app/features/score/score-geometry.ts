@@ -1,3 +1,6 @@
+import type { ArrangedPart } from '../../core/music/part-role';
+import { PITCH_GLIDE_SEMITONES, type GlideLane } from '../../core/music/phrase-glides';
+
 /** Canvas coordinates are CSS pixels; offsets are fractions of the full song. */
 export interface ScoreTimeGeometry {
   readonly width: number;
@@ -23,7 +26,13 @@ export interface ScoreRect extends ScorePoint { readonly width: number; readonly
 export interface CanvasBounds { readonly left: number; readonly top: number; readonly width: number; readonly height: number }
 
 export const VELOCITY_HEIGHT = 34;
+export const GLIDE_PADDING = 4;
+export const GLIDE_HEIGHT = VELOCITY_HEIGHT - GLIDE_PADDING * 2;
 const MAX_PITCH_ROW_HEIGHT = 30;
+
+export function glideLaneY(lane: GlideLane, value: number): number {
+  return GLIDE_PADDING + GLIDE_HEIGHT * (lane === 'pitch' ? (1 - value / PITCH_GLIDE_SEMITONES) / 2 : 1 - value);
+}
 
 export function canvasPoint(clientX: number, clientY: number, bounds: CanvasBounds, size: { width: number; height: number }): ScorePoint {
   return { x: (clientX - bounds.left) * size.width / Math.max(1, bounds.width),
@@ -44,6 +53,23 @@ export function scoreHeight(geometry: Pick<ScorePitchGeometry, 'height' | 'veloc
 
 export function laneHeight(geometry: ScorePitchGeometry): number {
   return Math.min(MAX_PITCH_ROW_HEIGHT, Math.max(1, geometry.harmonicHeight) * geometry.verticalScale / (geometry.pitchMax - geometry.pitchMin + 1));
+}
+
+export interface NotePitchBounds {
+  readonly notePitchMin: number;
+  readonly notePitchMax: number;
+}
+
+export function harmonicNotePitchBounds(notes: readonly { midi: number; color: ArrangedPart }[]): NotePitchBounds {
+  let notePitchMin = Infinity;
+  let notePitchMax = -Infinity;
+  for (const note of notes) {
+    if (note.color !== 'drums') {
+      notePitchMin = Math.min(notePitchMin, note.midi);
+      notePitchMax = Math.max(notePitchMax, note.midi);
+    }
+  }
+  return notePitchMin === Infinity ? { notePitchMin: 48, notePitchMax: 72 } : { notePitchMin, notePitchMax };
 }
 
 /** Fill the overview with pitch rows even when the visible phrase spans only one note. */

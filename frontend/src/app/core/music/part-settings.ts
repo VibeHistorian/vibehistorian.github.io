@@ -108,10 +108,11 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
     { ...choice('ending', 'Ending', ['OPEN', 'CLOSED', 'LOOP']), defaultValue: 'LOOP' },
     { ...choice('style', 'Style', ['TONAL', 'MODAL', 'JAZZ']), defaultValue: 'TONAL' },
     { ...choice('form', 'Form', ['STATEMENT_VARIATION', 'QUESTION_ANSWER', 'SENTENCE', 'CONTINUOUS']), defaultValue: 'STATEMENT_VARIATION' },
-    { ...choice('rhythm', 'PATTERN', ['melody1', 'durations']), defaultValue: 'melody1',
-      description: 'melody1 uses the generated melody rhythm. Durations supplies note lengths and pauses from the duration editor.' },
-    { key: 'patternFlip', label: 'Pattern flip', kind: 'boolean', defaultValue: false,
-      description: 'Swap notes and pauses in custom durations.' },
+    { ...choice('rhythm', 'PATTERN', ['melody1', ...RHYTHM_PATTERNS, 'durations']), defaultValue: 'melody1',
+      description: 'melody1 generates a rhythm. Grid patterns set exact attacks within each chord, with at least two attacks after Join. Durations uses the duration editor.' },
+    ...rhythmControls.filter(control => ['hitsPerPattern', 'euclideanPulses', 'patternShift', 'patternFlip', 'customPattern'].includes(control.key)),
+    { ...choice('patternJoinMode', 'Pattern Join', ['NOJOIN', 'EXPAND', 'JOIN']), defaultValue: 'NOJOIN',
+      description: 'NOJOIN keeps one step per hit. EXPAND sustains into following rests. JOIN ties consecutive hits into one attack. Each chord starts a new grid.' },
     ...durationControls,
     { ...choice('targetDirection', 'DIRECTION', ['ANY', 'ASC', 'DESC']), defaultValue: 'ASC', advanced: true,
       description: 'Direction for this track’s prepared targets and contextual contour. Applies on Compose and Reseed.' },
@@ -130,6 +131,20 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
     { key: 'fillPausesPerChord', label: 'Fill pauses per chord', kind: 'boolean', defaultValue: false, advanced: true,
       description: 'With Fill pauses enabled, protect each chord’s first note and keep rest filling within its chord.' },
     number('speed', 'Speed', -100, 100, 50, ''),
+    { ...number('entryPlacement', 'Entry Placement', 0, 100, 0), advanced: true,
+      description: 'Leave more space before the phrase enters on an offbeat. Start Note still controls whether the planned entry sounds.' },
+    { ...number('rhythmicGrouping', 'Rhythmic Grouping', 0, 100, 0), advanced: true,
+      description: 'Gather short attacks into bursts and leave more space between them. Speed and Pause still shape the amount of activity.' },
+    { ...number('syncopation', 'Syncopation', -100, 100, 0), advanced: true,
+      description: 'Negative values favor the beat. Positive values anticipate the beat. Speed and Pause still shape the underlying rhythm.' },
+    { ...number('rhythmicReuse', 'Rhythmic Reuse', 0, 100, 0), advanced: true,
+      description: 'Reuse more of the rhythm and rest placements when a Word returns. Phrase endings can still vary.' },
+    { ...number('motifLength', 'Motif Length', 0, 8, 0, ' bars'), advanced: true,
+      description: 'Repeat a rhythm cell of this length inside the phrase using Rhythmic Reuse. Zero uses the whole phrase.' },
+    { ...number('variationLocation', 'Variation Location', -100, 100, 0), advanced: true,
+      description: 'With Rhythmic Reuse, negative values favor variation at the opening and positive values favor the tail. Zero keeps the default placement.' },
+    { ...number('pitchReuse', 'Pitch Reuse', 0, 100, 0), advanced: true,
+      description: 'Favor familiar pitch intervals when a Word returns. Motifs can transpose or adapt to the harmony.' },
     { key: 'fillPauses', label: 'Fill pauses', kind: 'boolean', defaultValue: false,
       description: 'Extend preceding notes through generated pauses. Fill determines which pauses add note duration.' },
     { key: 'chordNoteChoices', label: 'TARGETS', kind: 'integers', minimum: -24, maximum: 24, defaultValue: [0, 2, 2, 4],
@@ -145,9 +160,13 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
       description: 'Chance to keep the first note of each chord on time. Otherwise delay and shorten it, or silence very short starts; the chord timeline stays fixed.' },
     number('pauseChance', 'Pause', 0, 100, 0), number('swingPercent', 'Swing', 0, 100, 50),
     number('accents', 'Accent', 0, 100, 100),
+    { ...number('velocityContrast', 'Velocity Contrast', -100, 100, 0),
+      description: 'Negative values emphasize supporting notes. Positive values emphasize arrivals, pickups and strong beats. Zero preserves the seeded dynamics.' },
     { ...number('transpose', 'Transpose', -36, 36, 0, ' st'), allowedValues: MELODY_TRANSPOSES },
     number('velocityMin', 'Min velocity', 1, 127, 80, ''), number('velocityMax', 'Max velocity', 1, 127, 105, ''),
     number('noteLengthMultiplier', 'Note length', 25, 200, 100),
+    { ...number('articulationContrast', 'Articulation Contrast', -100, 100, 0), advanced: true,
+      description: 'Negative values clip landmarks and extend supporting notes. Positive values let landmarks ring and shorten supporting notes.' },
     ...common],
   bass: [...fill, ...rhythmControls.map(control => control.key === 'rhythm' ? { ...control, options: BASS_RHYTHMS, defaultValue: 'bass1' } : control), ...durationControls, span,
     number('noteVariation', 'Note variance', 0, 100, 20), { key: 'octaveInterval', label: 'Octave interval', kind: 'boolean' },
@@ -274,6 +293,14 @@ export function resolvePartTrack(track: CompositionTrack, section?: ArrangementS
   return { ...track, generatorSettings: { ...track.generatorSettings,
     ...resolveVariationPatch(track, section, globals),
     ...section.rolePartOverrides?.[track.role], ...section.trackPartOverrides?.[track.id] } } as CompositionTrack;
+}
+
+/** Store only values that differ from the role layer so the other controls keep inheriting. */
+export function sectionTrackSettingsDifferences(track: CompositionTrack, section: ArrangementSection,
+  settings: PartSettingsPatch, globals?: MelodyGlobalSettings): PartSettingsPatch {
+  const inherited = settingsValues(resolvePartTrack(track, { ...section, trackPartOverrides: undefined }, globals).generatorSettings, track.role);
+  return copyPartSettings(Object.fromEntries(Object.entries(settingsValues(settings, track.role))
+    .filter(([field, value]) => !partValuesEqual(value, inherited[field]))) as PartSettingsPatch);
 }
 
 export function hasPartOverrides(section: ArrangementSection, role: ArrangedPart, trackId?: string): boolean {

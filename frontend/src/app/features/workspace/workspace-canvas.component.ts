@@ -1,3 +1,5 @@
+import { TooltipDirective } from '../../shared/tooltip.directive';
+import { LiveRecordingService } from '../../core/audio/live-recording.service';
 import { ProjectTabsComponent } from '../project-tabs/project-tabs.component';
 import { drumSelectionSlot, projectDrumPitches, resolvedDrumSlots } from '../../core/project/project-drum-kit';
 import { MenuSelectComponent } from '../../shared/menu-select.component';
@@ -8,23 +10,31 @@ import { DuplicateTrackDialogComponent } from '../tracks/duplicate-track-dialog.
 import { Dialog } from '@angular/cdk/dialog';
 import { Overlay } from '@angular/cdk/overlay';
 import { TrackPresetDialogComponent } from '../tracks/track-preset-dialog.component';
-import { BUILTIN_TRACK_PRESETS } from '../../core/project/builtin-track-presets';
+import { BUILTIN_TRACK_PRESETS, BUILTIN_MULTI_ROLE_PRESETS } from '../../core/project/builtin-track-presets';
 import type { TrackPreset } from '../../core/project/track-presets';
-import { readTrackPresetLibrary } from '../../core/ui/track-preset-storage';
+import { TrackPresetStorage } from '../../core/ui/track-preset-storage';
 import { ArrangementVariationsDialogComponent } from '../arrangement/arrangement-variations-dialog.component';
 import type { VariationScope } from '../../core/project/arrangement-variation-draft';
 import { isScaleMode } from '../../core/music/scales';
 import { NgTemplateOutlet } from '@angular/common';
 import { SectionContextEditorComponent } from '../arrangement/section-context-editor.component';
-import { resolveProjectTimeline } from '../../core/music/project-timeline';
+import { resolveProjectTimeline, resolveSectionTrackGlides } from '../../core/music/project-timeline';
+import { MAX_GLIDE_MS, VOICE_MODES, type VoiceMode } from '../../core/music/track-voicing';
+import { clipGlideSegments, glidesByChannel, shiftGlideSegments, withGlidePreview, type GlideReplacement, type GlideSegment, type PhraseGlides } from '../../core/music/phrase-glides';
+import type { ScoreGlideReference } from '../score/score-glide-lane.component';
 import { sectionDurationBeats } from '../../core/music/section-context';
+import { sectionPhraseBounds } from '../../core/music/phrase-bounds';
 import { sectionHarmonyDisplay } from '../../core/music/harmony-display';
 import { MAX_VOLUME_PERCENT, mixEnabled, validVolumePercent } from '../../core/audio/mix-values';
+import { INSTRUMENT_TONE_CONTROLS, type InstrumentToneKey } from '../../core/audio/instrument-tone';
+import { InstrumentSettingsService } from '../../core/audio/instrument-settings.service';
+import { synthInstrumentEnvelopes } from '../../core/audio/tiny-synth-engine';
 import { samePhraseInputs } from '../../core/music/phrase-inputs';
-import { ChangeDetectionStrategy, Component, computed, effect, inject, signal, untracked, viewChild } from '@angular/core';
+import { partEditorContext } from '../part-settings/part-editor-context';
+import { ChangeDetectionStrategy, Component, computed, effect, inject, resource, signal, untracked, viewChild } from '@angular/core';
 import { type ArrangedPart, ARRANGED_PARTS, PART_GENERATION_AVAILABLE, tracksInRoleOrder } from '../../core/music/part-role';
 import { type ArrangementSection, type SectionType, SECTION_TYPES } from '../../core/project/arrangement.model';
-import type { CompositionTrack } from '../../core/project/track.model';
+import { drumPanIsAutomatic, type CompositionTrack } from '../../core/project/track.model';
 import type { CompositionProject } from '../../core/project/project.model';
 import type { PartSettingsScope } from '../../core/project/part-settings-scope';
 import type { TrackGenerationPolicyPatch, InstrumentGenerationPolicy, InstrumentPool } from '../../core/music/generation-policy.model';
@@ -36,8 +46,7 @@ import { MidiOutputService } from '../../core/audio/midi-output.service';
 import { GM_INSTRUMENTS } from '../../core/music/gm-instruments';
 import { trackPhraseSource } from '../../core/music/phrase';
 import { hasManualPhrase } from '../../core/music/phrase-range-edit';
-import { getDiatonicChords } from '../../core/music/harmony';
-import { sectionGenerationHarmony } from '../../core/music/project-harmony';
+import { BASE_KEY, getDiatonicChords } from '../../core/music/harmony';
 
 
 import { ProjectService } from '../../core/project/project.service';
@@ -45,8 +54,9 @@ import { WorkspaceUiService } from '../../core/ui/workspace-ui.service';
 import type { SettingsSelection } from '../../core/ui/workspace-ui.service';
 import { ArrangementOverviewComponent } from '../arrangement/arrangement-overview.component';
 import { ScoreCanvasComponent } from '../score/score-canvas.component';
+import { harmonicNotePitchBounds } from '../score/score-geometry';
 import { ScoreChordLabelsDirective } from '../score/score-chord-labels.directive';
-import type { ScoreCanvasNote, ScoreCanvasTrack, ScoreSectionFocus, ScoreViewport } from '../score/score-canvas.component';
+import type { ScoreCanvasNote, ScoreCanvasTrack, ScoreTimeFocus, ScoreViewport } from '../score/score-canvas.component';
 import { EditWorkspaceComponent } from '../edit/edit-workspace.component';
 import { PartSettingsEditorComponent } from '../part-settings/part-settings-editor.component';
 import { PartScopeActionsComponent } from '../part-settings/part-scope-actions.component';
@@ -79,7 +89,7 @@ const ROLE_NAMES: Readonly<Record<ArrangedPart, string>> = {
 
 @Component({
   selector: 'vc-workspace-canvas',
-  imports: [ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent],
+  imports: [TooltipDirective, ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '(window:resize)': 'updatePartSettingsLayout()' },
   templateUrl: './workspace-canvas.component.html',
@@ -87,13 +97,29 @@ const ROLE_NAMES: Readonly<Record<ArrangedPart, string>> = {
 })
 export class WorkspaceCanvasComponent {
   private readonly contextOverlay = inject(Overlay);
-  trackContextItems(): readonly ContextMenuItem[] {
-    return [{ id: 'duplicate', label: 'Duplicate', disabled: this.editing() || this.project().tracks.length >= 64,
-      children: [{ id: 'empty', label: 'Global (empty)' }, { id: 'events', label: 'Global + Events' }] }];
+  trackContextItems(track: CompositionTrack): readonly ContextMenuItem[] {
+    const disabled = this.editing();
+    const items: ContextMenuItem[] = [
+      { id: 'edit-notes', label: 'Edit notes', disabled },
+      { id: 'duplicate', label: 'Duplicate', disabled: disabled || this.project().tracks.length >= 64,
+        children: [{ id: 'empty', label: 'Global (empty)' }, { id: 'events', label: 'Global + Events' }] },
+    ];
+    if (hasManualPhrase(track) && this.generationAvailable[track.role]) {
+      items.push({ id: 'restore-generated', label: 'Restore generated', disabled });
+    }
+    if (this.canRemoveTrack(track.id)) items.push({ id: 'remove', label: 'Remove', disabled });
+    return items;
   }
   trackContextAction(trackId: string, action: ContextMenuAction): void {
-    if (this.editing() || !this.project().tracks.some(track => track.id === trackId)) return;
-    if (action.id === 'empty') {
+    const track = this.project().tracks.find(track => track.id === trackId);
+    if (this.editing() || !track) return;
+    if (action.id === 'edit-notes') {
+      this.openTrackEditor(trackId);
+    } else if (action.id === 'restore-generated') {
+      this.restoreTrackPhrase(track);
+    } else if (action.id === 'remove') {
+      this.removeTrack(trackId);
+    } else if (action.id === 'empty') {
       this.projects.duplicateTrack(trackId, { manualNotes: false, presences: false, overrides: false, variations: false });
     } else if (action.id === 'events') {
       this.presetDialogs.open(DuplicateTrackDialogComponent, {
@@ -113,35 +139,66 @@ export class WorkspaceCanvasComponent {
     this.presetDialogs.open(ArrangementVariationsDialogComponent, { ariaLabel: 'Arrangement variations', data: scope });
   }
   private readonly presetDialogs = inject(Dialog);
-  openTrackPresets(role: ArrangedPart): void {
-    this.presetDialogs.open(TrackPresetDialogComponent, { ariaLabel: `${ROLE_NAMES[role]} preset manager`, data: { role, name: ROLE_NAMES[role] } });
+  openTrackPresets(role: ArrangedPart | 'all'): void {
+    this.presetDialogs.open(TrackPresetDialogComponent, { ariaLabel: `${role === 'all' ? 'All roles' : ROLE_NAMES[role]} preset manager`, data: { role, name: role === 'all' ? 'All roles' : ROLE_NAMES[role] } });
   }
-  private readonly quickUserPresets = signal<readonly TrackPreset[]>([]);
+  private readonly trackPresetStorage = inject(TrackPresetStorage);
   private invertQuickPresetReplace = false;
   refreshQuickPresets(event?: MouseEvent): void {
     this.invertQuickPresetReplace = event?.shiftKey === true;
-    this.quickUserPresets.set(readTrackPresetLibrary() ?? []);
   }
-  presetContextItems(role: ArrangedPart): readonly ContextMenuItem[] {
+  presetContextItems(role: ArrangedPart | 'all'): readonly ContextMenuItem[] {
     const items = (presets: readonly TrackPreset[], source: string) => presets.filter(preset => preset.role === role)
       .map(preset => ({ id: `${source}:${preset.name}`, label: `${preset.name} (${preset.tracks.length})`, disabled: this.editing() }));
-    const user = items(this.quickUserPresets(), 'user');
-    return [{ id: 'factory', label: 'Factory', children: items(BUILTIN_TRACK_PRESETS, 'factory') },
+    const user = items(this.trackPresetStorage.library() ?? [], 'user');
+    return [{ id: 'factory', label: 'Factory', children: items([...BUILTIN_TRACK_PRESETS, ...BUILTIN_MULTI_ROLE_PRESETS], 'factory') },
       ...(user.length ? [{ id: 'user', label: 'User', children: user }] : [])];
   }
-  loadQuickPreset(role: ArrangedPart, action: ContextMenuAction): void {
+  readonly rolePresetItems = computed(() => Object.fromEntries(ARRANGED_PARTS.map(role => [role, this.presetContextItems(role)])));
+
+  private findQuickPreset(role: ArrangedPart | 'all', presetId: string): TrackPreset | undefined {
+    const factory = presetId.startsWith('factory:');
+    const source = factory ? [...BUILTIN_TRACK_PRESETS, ...BUILTIN_MULTI_ROLE_PRESETS] : this.trackPresetStorage.library() ?? [];
+    return source.find(preset => preset.role === role && `${factory ? 'factory' : 'user'}:${preset.name}` === presetId);
+  }
+
+  loadQuickPreset(role: ArrangedPart | 'all', action: ContextMenuAction): void {
     if (this.editing()) return;
-    const factory = action.id.startsWith('factory:');
-    const source = factory ? BUILTIN_TRACK_PRESETS : readTrackPresetLibrary() ?? [];
-    const preset = source.find(preset => preset.role === role && `${factory ? 'factory' : 'user'}:${preset.name}` === action.id);
+    const preset = this.findQuickPreset(role, action.id);
     if (!preset) return;
     const replace = this.preferences.replacePresetTracks();
-    this.projects.loadTrackPreset(role, preset.tracks, this.invertQuickPresetReplace ? !replace : replace);
+    const result = this.projects.loadTrackPreset(role, preset.tracks, this.invertQuickPresetReplace ? !replace : replace);
+    this.allRoleMessage.set(result === 'invalid' ? 'Cannot load preset. Check track capacity and local settings.' : '');
+  }
+
+  loadRoleCellPreset({ sectionId, role, presetId }: { sectionId: string; role: ArrangedPart; presetId: string }): void {
+    if (this.editing()) return;
+    const preset = this.findQuickPreset(role, presetId);
+    if (!preset) return;
+    const result = this.projects.loadSectionRolePreset(sectionId, role, preset.tracks);
+    this.allRoleMessage.set(result === 'invalid' ? 'Cannot load preset. Check section settings.' : '');
+  }
+  readonly allRoleExpanded = signal(false);
+  readonly allRoleMessage = signal('');
+  readonly allTrackIds = computed(() => this.project().tracks.map(track => track.id));
+  readonly canRerollAll = computed(() => this.project().tracks.some(track => !track.rerollLocked));
+  rerollAll(instrumentsOnly = false, overrideRoleToggles = false): void {
+    if (this.editing()) return;
+    const result = this.projects.rerollAllTracks(instrumentsOnly, overrideRoleToggles);
+    this.allRoleMessage.set(result === 'invalid' ? 'Reroll conflicts with local settings. Change cancelled.'
+      : result === 'unchanged' ? 'No eligible track settings changed.' : '');
+  }
+  previewMasterVolume(value: number): void {
+    this.playback.updateMasterVolume(value);
+  }
+  updateMasterVolume(value: number): void {
+    this.projects.updateSettings({ masterVolumePercent: value });
+    this.playback.updateMasterVolume(this.project().masterVolumePercent ?? 100);
   }
   readonly instrumentMenuGroups = INSTRUMENT_MENU_GROUPS;
   readonly drumMenuGroups = DRUM_MENU_GROUPS;
   readonly drumSelectOptions = computed(() => {
-    const project = this.project(), slots = resolvedDrumSlots(project);
+    const project = this.projects.projectWithoutVolumeChanges(), slots = resolvedDrumSlots(project);
     const pool = INSTRUMENT_POOLS[this.instrumentPolicyFor('drums').pool as Exclude<InstrumentPool, 'AUTO'>];
     return Object.fromEntries(project.tracks.filter(track => track.role === 'drums').map(track => {
       const retained = projectDrumPitches(project, [track.id]);
@@ -153,7 +210,7 @@ export class WorkspaceCanvasComponent {
       })];
     }));
   });
-  readonly instrumentSelectOptions = computed(() => Object.fromEntries(Object.entries(this.trackInstrumentOptions()).map(([id, options]) => [id, options.map(instrument => ({ value: instrument.program, label: instrument.name }))])));
+  readonly instrumentSelectOptions = computed(() => Object.fromEntries(Object.entries(this.trackInstrumentOptions()).map(([id, options]) => [id, options.map(instrument => ({ value: instrument.program, label: `${instrument.name} · ${instrument.program + 1}` }))])));
   readonly channelSelectOptions = computed(() => this.midiChannels.map(channel => ({ value: channel, label: 'CH ' + channel.toString().padStart(2, '0') })));
   readonly sectionSelectOptions = computed(() => this.sectionTypes.map(type => ({ value: type, label: this.sectionLabel(type) })));
 
@@ -185,7 +242,10 @@ export class WorkspaceCanvasComponent {
   readonly defaultMix = DEFAULT_MIX;
   defaultChannel(track: CompositionTrack): number { return DEFAULT_TRACKS.find(item => item.role === track.role)!.midiChannel; }
   readonly maximumVolume = MAX_VOLUME_PERCENT;
+  readonly maximumGlide = MAX_GLIDE_MS;
+  readonly voiceModeOptions = VOICE_MODES.map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) }));
   readonly preferences = inject(UiPreferencesService);
+  readonly drumPanIsAutomatic = drumPanIsAutomatic;
   readonly projects = inject(ProjectService);
   readonly playback = inject(AudioPlaybackService);
   readonly workspaceUi = inject(WorkspaceUiService);
@@ -203,12 +263,34 @@ export class WorkspaceCanvasComponent {
     }));
   });
   readonly midi = inject(MidiOutputService);
+  private readonly instrumentSettings = inject(InstrumentSettingsService);
+  private readonly chiptunePatches = resource({
+    params: () => this.instrumentSettings.kind() === 'chiptune' ? 'chiptune' : undefined,
+    loader: async () => (await import('../../core/audio/chiptune-patches')).CHIPTUNE_PATCHES,
+  });
+  readonly toneProfiles = computed(() => {
+    const profiles = new Map<number, ReturnType<typeof instrumentToneProfile>>();
+    if (this.midi.selectedOutput()) return profiles;
+    const kind = this.instrumentSettings.kind(), bank = this.instrumentSettings.selectedBank();
+    const name = this.project().soundbankName ?? 'synth';
+    // An unavailable saved bank uses TinySynth temporarily. Its overrides belong to the saved bank.
+    if (kind === 'synth' && name !== 'synth' || kind === 'chiptune' && !this.chiptunePatches.hasValue()) return profiles;
+    for (const { role, mix: { program } } of this.project().tracks) {
+      if (role === 'drums' || profiles.has(program)) continue;
+      const envelopes = bank ? (bank.presets.find(preset => preset.bank === 0 && preset.program === program)?.regions ?? []).map(region => ({
+        attack: region.ampAttack ?? 0, decay: region.ampDecay, sustain: region.ampSustain, release: region.ampRelease ?? 0,
+      })) : synthInstrumentEnvelopes(program, kind === 'chiptune' ? this.chiptunePatches.value() : undefined);
+      if (envelopes.length) profiles.set(program, instrumentToneProfile(`${kind}:${program}`, name, envelopes));
+    }
+    return profiles;
+  });
   readonly drumInstruments = DRUM_INSTRUMENTS;
   readonly sectionTypes = SECTION_TYPES;
-  readonly chords = computed(() => getDiatonicChords(this.project().key, this.project().scale));
+  readonly chords = computed(() => getDiatonicChords(BASE_KEY, this.project().scale));
   readonly midiChannels = Array.from({ length: 16 }, (_, index) => index + 1);
   readonly roles = ARRANGED_PARTS.map((role) => ({ role, name: ROLE_NAMES[role] }));
   readonly generationAvailable = PART_GENERATION_AVAILABLE;
+  protected readonly hasManualPhrase = hasManualPhrase;
   readonly selectedTrackId = this.workspaceUi.selectedTrackId;
   readonly selectedRole = this.workspaceUi.selectedRole;
   readonly editingNoteId = this.workspaceUi.editingNoteId;
@@ -317,32 +399,24 @@ export class WorkspaceCanvasComponent {
     const target = this.localPartTarget();
     return target ? this.project().arrangement.find((section) => section.id === target.sectionId) : undefined;
   });
-  readonly effectiveContextTracks = computed(() => this.contextTracks().map((track) => resolvePartTrack(track, this.contextSection(), this.project().melodyGlobal)));
   readonly groupTrackSettings = computed(() => {
     if (!this.showGroupTrackSettings() || !this.partGenerationAvailable()) return [];
     const section = this.contextSection();
-    return this.effectiveContextTracks().map(track => {
+    return this.contextTracks().map(track => {
       const scope: PartSettingsScope = section
         ? { kind: 'section-track', sectionId: section.id, trackId: track.id }
         : { kind: 'global-track', trackId: track.id };
       return { track, scope, key: JSON.stringify(scope),
-        values: settingsValues(track.generatorSettings, track.role),
         overriddenKeys: Object.keys(section?.trackPartOverrides?.[track.id] ?? {}) };
     });
   });
   readonly partValues = computed(() => {
-    const values = this.effectiveContextTracks().map((track) => settingsValues(track.generatorSettings, track.role));
-    return Object.fromEntries(Object.keys(values[0] ?? {}).map((key) => [key,
-      values.every((value) => partValuesEqual(value[key], values[0][key])) ? values[0][key] : null]));
+    const scope = this.partScope();
+    return scope ? partEditorContext(this.project(), scope).values : {};
   });
   readonly overriddenKeys = computed(() => {
     const target = this.localPartTarget();
-    const section = this.contextSection();
-    if (!target || !section) return [];
-    return target.kind === 'section-role'
-      ? [...new Set([...Object.keys(section.rolePartOverrides?.[target.role] ?? {}),
-        ...this.contextTracks().flatMap(track => Object.keys(section.trackPartOverrides?.[track.id] ?? {}))])]
-      : Object.keys(section.trackPartOverrides?.[target.trackId] ?? {});
+    return target ? partEditorContext(this.project(), target).overriddenKeys : [];
   });
   readonly partResetChangesValues = computed(() => {
     const target = this.localPartTarget();
@@ -408,8 +482,8 @@ export class WorkspaceCanvasComponent {
   readonly editor = viewChild<EditWorkspaceComponent>('phraseEditor');
   readonly editSectionId = signal<string | null>(null);
   readonly editStartBeat = signal(0);
-  readonly editPhraseOffset = signal(0);
   readonly editPhraseLength = signal(16);
+  readonly editNoteBeat = signal<number | null>(null);
   readonly displayedRoles = signal(new Set<ArrangedPart>(ARRANGED_PARTS));
   toggleScoreRole(role: ArrangedPart): void {
     this.displayedRoles.update(roles => { const next = new Set(roles); if (next.has(role)) next.delete(role); else next.add(role); return next; });
@@ -430,28 +504,49 @@ export class WorkspaceCanvasComponent {
     const selected = this.selectedRole();
     this.collapsedGroups.set(new Set(ARRANGED_PARTS.filter(role => role !== selected)));
   });
-  readonly scoreSectionFocus = computed<ScoreSectionFocus>(() => {
+  readonly scoreSectionFocus = computed<ScoreTimeFocus>(() => {
     if (this.editing()) return this.scoreEditBounds();
+    this.projects.projectActivation();
     this.workspaceUi.sectionFocusRevision();
     this.selectedSectionIds();
-    // A changed selection must refit even when its bounds equal the full arrangement.
-    return { ...(this.workspaceUi.sectionRange() ?? this.scoreTimelineBounds()) };
+    // A new selection requests a fit even when its bounds match the old selection.
+    // Fitting the full score uses the current canvas extent, which can change as notes regenerate.
+    const range = this.workspaceUi.sectionRange();
+    return range ? { ...range } : { fullScore: true };
   });
   readonly scoreViewport = signal<ScoreViewport>({ scale: 1, offsetPercent: 0, width: 0, laneHeight: 40, verticalOffset: 0, scoreHeight: 0 });
 
   readonly scoreEditBounds = computed(() => {
-    const bounds = this.editor()?.editBounds() ?? { startBeat: 0, endBeat: this.editPhraseLength() };
+    const project = this.projects.projectWithoutVolumeChanges();
+    const section = project.arrangement.find(section => section.id === this.editSectionId());
+    const bounds = this.editor()?.editBounds() ?? (section ? sectionPhraseBounds(project, section)
+      : { startBeat: -4, endBeat: this.editPhraseLength() + 4 });
     return { startBeat: this.editStartBeat() + bounds.startBeat, endBeat: this.editStartBeat() + bounds.endBeat };
   });
-  private readonly phrasePlaybackEffect = effect(() => {
-    const project = this.project();
+  private readonly glidePreview = computed<GlideReplacement | null>(() => {
     const editor = this.editing() ? this.editor() : undefined;
-    const preview = editor?.draftReady() ? {
+    if (!editor?.draftReady()) return null;
+    const changes = editor.changedGlides();
+    if (!changes.length) return null;
+    const origin = this.editStartBeat();
+    return {
       ...this.scoreEditBounds(),
-      trackIds: editor.editedTracks().map(track => track.id),
+      glides: changes.map(change => ({ ...change, segments: shiftGlideSegments(change.segments, origin) })),
+    };
+  });
+  private readonly phrasePreview = computed(() => {
+    const editor = this.editing() ? this.editor() : undefined;
+    return editor?.draftReady() ? {
+      ...this.scoreEditBounds(),
+      trackIds: editor.editedTrackIds(),
       notes: editor.notes().map(note => ({ ...note, startBeat: note.startBeat + this.editStartBeat() })),
+      glides: this.glidePreview()?.glides ?? [],
     } : null;
-    untracked(() => this.playback.setPhrasePreview(project, preview));
+  });
+  private readonly phrasePlaybackEffect = effect(() => {
+    this.projects.projectWithoutVolumeChanges();
+    const preview = this.phrasePreview();
+    untracked(() => this.playback.setPhrasePreview(this.project(), preview));
   });
   readonly scoreTimelineBounds = computed(() => {
     const bounds = this.timeline().soundingBounds;
@@ -460,16 +555,87 @@ export class WorkspaceCanvasComponent {
     return { startBeat: Math.min(bounds.startBeat, edit.startBeat), endBeat: Math.max(bounds.endBeat, edit.endBeat) };
   });
   readonly scoreTimelineBeats = computed(() => this.scoreTimelineBounds().endBeat - this.scoreTimelineBounds().startBeat);
-  readonly scorePlayheadPercent = computed(() => (this.playback.beat() - this.scoreTimelineBounds().startBeat) / Math.max(1, this.scoreTimelineBeats()) * 100);
+  private readonly recording = inject(LiveRecordingService);
+  readonly scorePlayheadFlashing = computed(() => this.editing() && this.recording.countInFlash());
+  readonly scorePlayheadPercent = computed(() => {
+    const recordingBeat = this.editing() ? this.recording.phraseBeat() : null;
+    const beat = recordingBeat === null ? this.playback.beat() : recordingBeat + this.editStartBeat();
+    return (beat - this.scoreTimelineBounds().startBeat) / Math.max(1, this.scoreTimelineBeats()) * 100;
+  });
   readonly totalMeasures = computed(() => this.project().arrangement.reduce((sum, section) => sum + section.measures, 0));
   readonly selectedSectionBeats = computed(() => { const section = this.selectedSection(); return section ? sectionDurationBeats(this.project(), section) : 0; });
-  readonly timeline = computed(() => resolveProjectTimeline(this.project()));
+  readonly timeline = computed(() => resolveProjectTimeline(this.phraseProject()));
+  readonly channelGlides = computed(() => glidesByChannel(this.phraseProject().tracks, this.timeline().glidesByTrack));
+  readonly scoreTrackGlides = computed<ReadonlyMap<string, PhraseGlides>>(() => {
+    const tracks = this.phraseProject().tracks;
+    const preview = this.glidePreview();
+    const channels = preview ? glidesByChannel(tracks, withGlidePreview(this.timeline().glidesByTrack, preview)) : this.channelGlides();
+    const curvesByTrack = new Map<string, PhraseGlides>();
+    if (channels.size) for (const track of tracks) {
+      const curves = channels.get(track.midiChannel);
+      if (curves) curvesByTrack.set(track.id, curves);
+    }
+    return curvesByTrack;
+  });
+
+  channelTooltip(track: TrackRow, pitchGlide: boolean, volumeGlide: boolean): string {
+    const channel = track.role === 'drums' ? 'Percussion uses MIDI channel 10' : `MIDI channel ${track.midiChannel}`;
+    return channel + (pitchGlide ? ' · Pitch glide' : '') + (volumeGlide ? ' · Volume glide' : '');
+  }
+
+  readonly glideReference = computed<ScoreGlideReference | null>(() => {
+    const editor = this.editor();
+    const lane = editor?.glideLane(), owner = editor?.glideTrack();
+    if (!this.editing() || !lane || !owner) return null;
+    const project = this.projects.projectWithoutVolumeChanges();
+    const timeline = resolveProjectTimeline(project);
+    const tracks = project.tracks.filter(track => track.midiChannel === owner.midiChannel);
+    const byTrack = withGlidePreview(timeline.glidesByTrack, this.glidePreview());
+    const origin = this.editStartBeat();
+    const relative = (segments: readonly GlideSegment[]) => shiftGlideSegments(segments, -origin);
+    const sources = tracks.flatMap(track => {
+      const segments = Object.hasOwn(byTrack, track.id) ? byTrack[track.id][lane] : [];
+      return segments.length ? [{ label: track.name, segments: relative(segments) }] : [];
+    }).reverse();
+    const ghosts = tracks.flatMap(track => {
+      if (track.id !== owner.id) {
+        const segments = Object.hasOwn(byTrack, track.id) ? byTrack[track.id][lane] : [];
+        return segments.length ? [{ label: track.name, segments: relative(segments) }] : [];
+      }
+      const bounds = this.scoreEditBounds();
+      return timeline.sections.flatMap((section, index) => {
+        const item = project.arrangement[index];
+        const curves = resolveSectionTrackGlides(project, track, item, section)[lane];
+        const segments = section.sectionId === this.editSectionId()
+          ? [...clipGlideSegments(curves, -Infinity, bounds.startBeat), ...clipGlideSegments(curves, bounds.endBeat, Infinity)] : curves;
+        return segments.length ? [{ label: `${track.name} · ${this.sectionLabel(item.type)} · bar ${section.startMeasure}`,
+          segments: relative(segments) }] : [];
+      });
+    });
+    const effective = relative(glidesByChannel(tracks, byTrack).get(owner.midiChannel)?.[lane] ?? []);
+    return ghosts.length ? { ghosts, sources, effective } : null;
+  });
   readonly totalBeats = computed(() => this.timeline().arrangementBounds.endBeat);
   readonly loopRange = computed(() => this.playback.loopEnabled()
     ? this.workspaceUi.sectionRange() ?? this.timeline().soundingBounds : null);
 
   seek(beat: number): void {
     this.playback.seek(this.project(), beat);
+  }
+
+  seekAdjacentBoundary(direction: -1 | 1): void {
+    const timeline = this.timeline();
+    const section = this.editing() ? timeline.sections.find(section => section.sectionId === this.editSectionId()) : undefined;
+    if (this.editing() && !section) return;
+    const boundaries = section
+      ? section.slots.map(slot => slot.startBeat)
+      : [...timeline.sections.map(section => section.startBeat), timeline.arrangementBounds.endBeat];
+    const beat = this.playback.beat();
+    // Treat rounding noise at a fractional grid boundary as already on that boundary.
+    const next = direction === -1
+      ? boundaries.reverse().find(boundary => boundary < beat - 1e-7)
+      : boundaries.find(boundary => boundary > beat + 1e-7);
+    if (next !== undefined) this.seek(next);
   }
   readonly playheadPercent = computed(() => this.totalBeats() > 0
     ? this.playback.beat() / this.totalBeats() * 100 : 0);
@@ -530,7 +696,7 @@ export class WorkspaceCanvasComponent {
     if (!this.editing() || !editor) return this.scoreNotes().filter(note => this.editing()
       ? this.displayedRoles().has(note.color) : this.scoreVisibleTrackIds().has(note.part));
     const section = this.project().arrangement.find(section => section.id === this.editSectionId());
-    return editor.notes().map(note => {
+    return editor.canvasNotes().map(note => {
       const track = this.project().tracks.find(track => track.id === note.trackId)!;
       const changed = editor.changedTracks().some(changed => changed.id === track.id);
       return { ...note, startBeat: note.startBeat + this.editStartBeat(), part: note.trackId,
@@ -539,6 +705,8 @@ export class WorkspaceCanvasComponent {
         color: track.role, topPercent: 0, opacity: 0.5 + note.velocity / 127 * 0.5 };
     });
   });
+  readonly overviewNotePitchBounds = computed(() => this.editing() || this.preferences.shrinkPianoRollToVisibleNotes()
+    ? null : harmonicNotePitchBounds(this.scoreNotes()));
   readonly ghostNotes = computed<ScoreNote[]>(() => {
     const editor = this.editor();
     if (!this.editing() || !editor || !this.preferences.scoreGhostNotes()) return [];
@@ -735,14 +903,8 @@ export class WorkspaceCanvasComponent {
     this.projects.dismissGenerationError();
     this.projects.updatePartSettings(scope, { [change.key]: change.value });
     const row = this.groupTrackSettings().find(item => item.key === JSON.stringify(scope));
-    this.editFailure.set(!this.projects.generationError() && this.project() === before && !partValuesEqual((row?.values ?? this.partValues())[change.key], change.value)
+    this.editFailure.set(!this.projects.generationError() && this.project() === before && !partValuesEqual((row ? partEditorContext(this.project(), scope).values : this.partValues())[change.key], change.value)
       ? { scope: JSON.stringify(scope), message: 'Change cancelled because this value conflicts with another track or cell setting. Previous value kept.' } : null);
-  }
-
-  melodyRhythmHits(scope: PartSettingsScope): number {
-    const project = this.phraseProject();
-    const section = 'sectionId' in scope ? project.arrangement.find(item => item.id === scope.sectionId) : undefined;
-    return (section ? sectionGenerationHarmony(project,section,'melody').degrees : project.progression).length * 16;
   }
 
   resetPartSettings(scope: PartSettingsScope, field?: string | readonly string[]): void {
@@ -792,35 +954,33 @@ export class WorkspaceCanvasComponent {
   dismissPartWorkflowFeedback(): void { this.workflowFeedback.set(null); }
 
   openTrackEditor(trackId: string): void {
-    if (this.editing() || !this.project().tracks.some((track) => track.id === trackId)) return;
-    this.selectionBeforeEditing = this.workspaceUi.captureSettingsSelection();
-    const target = this.settingsTarget();
-    const sectionId = 'sectionId' in target ? target.sectionId : this.selectedSectionId() ?? this.project().arrangement[0]?.id ?? null;
-    const item = this.timelineSections().find(item => item.section.id === sectionId);
-    this.editSectionId.set(sectionId);
-    this.editPhraseOffset.set(0);
-    this.editStartBeat.set(item?.startBeat ?? 0);
-    this.editPhraseLength.set(Math.min(this.project().progression.length * 4, item ? sectionDurationBeats(this.project(), item.section) : this.totalBeats()));
-    this.workspaceUi.selectedTrackId.set(trackId);
-    this.editingNoteId.set(null);
-    this.editing.set(true);
+    this.openPhraseEditor(trackId);
   }
 
   openNoteEditor(note: ScoreNote): void {
-    if (this.editing() || !this.project().tracks.some((track) => track.id === note.part)) return;
-    const item = this.timelineSections().find((item, index, all) => note.sectionId ? item.section.id === note.sectionId
-      : note.startBeat >= item.startBeat && note.startBeat < (all[index + 1]?.startBeat ?? this.totalBeats()));
-    this.openTrackEditor(note.part);
-    if (item) {
-      const length = this.project().progression.length * 4;
-      const offset = Math.max(0, Math.min(Math.ceil(sectionDurationBeats(this.project(), item.section) / length) - 1,
-        Math.floor((note.startBeat - item.startBeat) / length))) * length;
-      this.editSectionId.set(item.section.id);
-      this.editPhraseOffset.set(offset);
-      this.editStartBeat.set(item.startBeat + offset);
-      this.editPhraseLength.set(Math.min(length, sectionDurationBeats(this.project(), item.section) - offset));
-    }
-    this.editingNoteId.set(note.id);
+    this.openPhraseEditor(note.part, note);
+  }
+
+  private openPhraseEditor(trackId: string, note?: ScoreNote): void {
+    const project = this.project();
+    if (this.editing() || !project.tracks.some(track => track.id === trackId)) return;
+    this.selectionBeforeEditing = this.workspaceUi.captureSettingsSelection();
+    const target = this.settingsTarget();
+    const sectionId = 'sectionId' in target ? target.sectionId : this.selectedSectionId() ?? project.arrangement[0]?.id ?? null;
+    const sections = this.timeline().sections;
+    const owner = note && sections.find(section => note.sectionId ? section.sectionId === note.sectionId
+      : note.startBeat >= section.startBeat && note.startBeat < section.endBeat);
+    const timing = owner ?? sections.find(section => section.sectionId === sectionId);
+    const section = project.arrangement.find(section => section.id === timing?.sectionId);
+    const startBeat = timing?.startBeat ?? 0;
+    this.editSectionId.set(section?.id ?? null);
+    this.editStartBeat.set(startBeat);
+    this.editPhraseLength.set(section ? sectionDurationBeats(project, section) : Math.min(project.progression.length * 4, this.totalBeats()));
+    this.workspaceUi.selectedTrackId.set(trackId);
+    this.editingNoteId.set(note?.id ?? null);
+    this.editNoteBeat.set(note ? note.startBeat - startBeat : null);
+    this.projects.beginPhraseHistory();
+    this.editing.set(true);
   }
 
   closeEditor(): void {
@@ -830,6 +990,12 @@ export class WorkspaceCanvasComponent {
     }
     this.editing.set(false);
     this.editingNoteId.set(null);
+    this.editNoteBeat.set(null);
+    this.projects.endPhraseHistory();
+  }
+
+  ngOnDestroy(): void {
+    if (this.editing()) this.projects.endPhraseHistory();
   }
 
 
@@ -953,11 +1119,6 @@ export class WorkspaceCanvasComponent {
     this.projects.clearTrackPresence(action.note.part, action.scope === 'section' ? section!.section.id : undefined);
   }
 
-  duplicateTrack(trackId: string): void {
-    const duplicateId = this.projects.duplicateTrack(trackId);
-    if (duplicateId) this.selectTrack(duplicateId);
-  }
-
   removeTrack(trackId: string): void {
     const current = this.tracks();
     const index = current.findIndex((track) => track.id === trackId);
@@ -984,7 +1145,7 @@ export class WorkspaceCanvasComponent {
   }
 
   updateDrumPitch(track: CompositionTrack, selection: string): void {
-    if (!this.editing() && track.role === 'drums') this.projects.updateTrackGeneratorSettings(track.id, { pitch: Number(selection) });
+    if (track.role === 'drums') this.projects.updateTrackGeneratorSettings(track.id, { pitch: Number(selection) });
   }
 
   reorderTrack(trackId: string, offset: -1 | 1): void {
@@ -1033,15 +1194,21 @@ export class WorkspaceCanvasComponent {
     if (event.button === 1) event.preventDefault();
   }
 
-  updateTrackMix(trackId: string, setting: 'panPercent' | 'volumePercent', value: number): void {
-    this.projects.updateTrack(trackId, { mix: { [setting]: value } });
+  updateTrackVolume(trackId: string, volumePercent: number): void {
+    this.projects.updateTrack(trackId, { mix: { volumePercent } });
+    const track = this.project().tracks.find(candidate => candidate.id === trackId);
+    if (track) this.playback.updateTrackVolume(trackId, track.mix.volumePercent);
+  }
+
+  updateTrackPan(trackId: string, panPercent: number): void {
+    this.projects.updateTrack(trackId, { mix: { panPercent } });
     this.playback.updateMix(this.project());
   }
 
-  previewTrackMix(trackId: string, setting: 'panPercent' | 'volumePercent', value: number): void {
+  previewTrackPan(trackId: string, panPercent: number): void {
     const project = this.project();
     this.playback.updateMix({ ...project, tracks: project.tracks.map((track) => track.id === trackId
-      ? { ...track, mix: { ...track.mix, [setting]: value } } : track) });
+      ? { ...track, mix: { ...track.mix, panPercent } } : track) });
   }
 
   sectionLabel(type: string): string { return type.replaceAll('_', ' '); }
@@ -1050,35 +1217,41 @@ export class WorkspaceCanvasComponent {
   updateTrackName(event: Event): void {
     this.projects.updateTrack(this.selectedTrackId(), { name: this.inputValue(event) });
   }
-  restoreTrackPhrase(): void {
-    if (!this.generationAvailable[this.selectedTrack().role]) return;
-    this.projects.clearTrackPhrase(this.selectedTrackId());
+  restoreTrackPhrase(track: CompositionTrack = this.selectedTrack()): void {
+    if (!this.generationAvailable[track.role]) return;
+    this.projects.clearTrackPhrase(track.id);
   }
   updateChannel(track: CompositionTrack, selection: string): void {
     if (this.editing() || track.role === 'drums') return;
     const channel = Number(selection);
     if (Number.isInteger(channel)) this.projects.updateTrack(track.id, { midiChannel: channel });
   }
+  updateVoiceMode(track: CompositionTrack, mode: string): void {
+    if (!this.editing()) this.projects.updateTrack(track.id, { voiceMode: mode as VoiceMode });
+  }
   updateInstrument(track: CompositionTrack, selection: string): void {
-    if (this.editing() || track.role === 'drums') return;
+    if (track.role === 'drums') return;
     const program = Number(selection);
     if (this.instruments.some((instrument) => instrument.program === program)) {
       this.projects.updateTrack(track.id, { mix: { program } });
       this.playback.updateMix(this.project());
     }
   }
+  updateInstrumentTone(track: CompositionTrack, soundbankName: string, key: InstrumentToneKey, value: number | undefined): void {
+    if (!this.midi.selectedOutput()) {
+      this.projects.updateTrackInstrumentTone(track.id, track.mix.program, soundbankName, key, value);
+    }
+  }
   updateVolume(event: Event): void {
     const volumePercent = Number(this.inputValue(event));
     if (validVolumePercent(volumePercent)) {
-      this.projects.updateTrack(this.selectedTrackId(), { mix: { volumePercent } });
-      this.playback.updateMix(this.project());
+      this.updateTrackVolume(this.selectedTrackId(), volumePercent);
     }
   }
   updatePan(event: Event): void {
     const panPercent = Number(this.inputValue(event));
     if (Number.isInteger(panPercent) && panPercent >= -100 && panPercent <= 100) {
-      this.projects.updateTrack(this.selectedTrackId(), { mix: { panPercent } });
-      this.playback.updateMix(this.project());
+      this.updateTrackPan(this.selectedTrackId(), panPercent);
     }
   }
   panName(value: number): string {
@@ -1089,4 +1262,25 @@ export class WorkspaceCanvasComponent {
   private inputValue(event: Event): string {
     return (event.target as HTMLInputElement | HTMLSelectElement).value;
   }
+}
+
+function instrumentToneProfile(id: string, soundbankName: string,
+  envelopes: readonly { attack: number; decay: number; sustain: number; release: number }[]) {
+  const values = {
+    attackMs: envelopes.map(envelope => envelope.attack * 1000),
+    decayMs: envelopes.map(envelope => envelope.decay * 1000),
+    sustainPercent: envelopes.map(envelope => envelope.sustain * 100),
+    releaseMs: envelopes.map(envelope => envelope.release * 1000),
+    vibratoCents: [0], tremoloPercent: [0],
+  };
+  return { soundbankName, controls: INSTRUMENT_TONE_CONTROLS.map(control => {
+    const range = values[control.key];
+    const defaultValue = range.reduce((max, value) => Math.max(max, value), 0);
+    const minimum = range.reduce((min, value) => Math.min(min, value), defaultValue);
+    const min = Number(minimum.toFixed(2));
+    const max = Number(defaultValue.toFixed(2));
+    return { ...control, id: `${id}:${control.key}`, defaultValue, varied: minimum !== defaultValue,
+      defaultText: `${min === max ? max : `${min}–${max}`}${control.unit}`,
+    };
+  }) };
 }

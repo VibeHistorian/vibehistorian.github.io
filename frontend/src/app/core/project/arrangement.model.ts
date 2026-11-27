@@ -1,6 +1,7 @@
 import type { ScaleMode } from '../music/harmony';
 import type { ArrangedPart } from '../music/part-role';
 import type { PhraseNote } from '../music/phrase-note';
+import type { PhraseGlideEdit } from '../music/phrase-glides';
 import type { PartSettingsByRole, PartSettingsPatch } from '../music/part-settings.model';
 
 export type SectionType =
@@ -11,6 +12,8 @@ export interface ArrangementSection {
   readonly variations?: import('../music/arrangement-variation.model').SectionVariations;
   /** Sparse section context; omission inherits project/part values. */
   readonly context?: SectionMusicalContext;
+  /** Mode conversion for track-owned manual notes used in this section. */
+  readonly manualPhraseMode?: { readonly from: ScaleMode; readonly to: ScaleMode };
   readonly customChords?: readonly (import('../music/harmony').ProgressionChord | null)[];
   readonly customDurations?: readonly number[];
   /** Realized harmony selections; explicit section chords take precedence. */
@@ -25,6 +28,7 @@ export interface ArrangementSection {
   readonly rolePartOverrides?: Readonly<Partial<{ [R in ArrangedPart]: Partial<PartSettingsByRole[R]> }>>;
   /** Manual phrase for this section and independent track, in section-relative beats. */
   readonly trackPhrases?: Readonly<Record<string, readonly PhraseNote[]>>;
+  readonly trackGlides?: Readonly<Record<string, readonly PhraseGlideEdit[]>>;
   /** Use generated notes here even when the global track has a manual phrase. */
   readonly generatedTrackIds?: readonly string[];
   readonly trackPartOverrides?: Readonly<Record<string, PartSettingsPatch>>;
@@ -34,10 +38,9 @@ export interface SectionMusicalContext {
   readonly velocityPercent?: Readonly<Partial<Record<ArrangedPart, number>>>;
   readonly tempoBpm?: number;
   readonly swingPercent?: number;
-  readonly key?: string;
   readonly scale?: ScaleMode;
   readonly keyChange?: number;
-  /** Direct transposition or an ending ii–V cadence in the selected section key. */
+  /** Direct transposition or an ending ii–V cadence in the section’s transposed key. */
   readonly keyChangeType?: 'direct' | 'two-five-one';
   readonly beatDurationMultiplier?: 0.5 | 1 | 2;
 }

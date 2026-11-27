@@ -1,3 +1,4 @@
+import { TooltipDirective } from '../../shared/tooltip.directive';
 import { MenuSelectComponent } from '../../shared/menu-select.component';
 import { SCALE_MENU_GROUPS } from '../harmony/scale-menu-groups';
 import { elapsedTime } from '../../core/ui/musical-time';
@@ -10,14 +11,13 @@ import { AudioPlaybackService } from '../../core/audio/audio-playback.service';
 import { ProjectService } from '../../core/project/project.service';
 import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
 import { WorkspaceUiService } from '../../core/ui/workspace-ui.service';
-import { effectiveKey } from '../../core/music/harmony';
-import { MixButtonsComponent } from '../tracks/mix-buttons.component';
+import { BASE_KEY, effectiveKey } from '../../core/music/harmony';
 import { CompactKnobComponent } from '../../shared/compact-knob.component';
 import { ChordletEditorComponent } from '../harmony/chordlet-editor.component';
 
 @Component({
   selector: 'vc-transport-dock',
-  imports: [MenuSelectComponent, MixButtonsComponent, CompactKnobComponent, ChordletEditorComponent],
+  imports: [TooltipDirective, MenuSelectComponent, CompactKnobComponent, ChordletEditorComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './transport-dock.component.html',
   styleUrl: './transport-dock.component.css',
@@ -33,6 +33,7 @@ export class TransportDockComponent {
   readonly instrumentMenuGroups = computed(() => [{ id: 'soundfonts', label: 'Soundfonts', values: this.instruments.loaded().map(bank => bank.id) }]);
   readonly instrumentActions = computed(() => [{ id: 'load-soundfont', label: 'Load soundfont…', disabled: this.instruments.busy() }]);
   readonly instrumentLabel = computed(() => this.instrumentOptions().find(option => option.value === this.instruments.kind())?.label ?? 'Audio instrument engine');
+  readonly usingSynthFallback = computed(() => this.instruments.kind() === 'synth' && (this.project().soundbankName ?? 'synth') !== 'synth');
   selectInstrument(value: string): void {
     this.playback.stop();
     this.instruments.select(value);
@@ -47,7 +48,7 @@ export class TransportDockComponent {
     if (file) await this.instruments.load(file);
   }
   readonly playback = inject(AudioPlaybackService);
-  private readonly projects = inject(ProjectService);
+  protected readonly projects = inject(ProjectService);
   readonly workspaceUi = inject(WorkspaceUiService);
   readonly project = this.projects.project;
   readonly seedInput = this.projects.seedInput;
@@ -57,9 +58,10 @@ export class TransportDockComponent {
   toggleComposeRandomization(field: 'randomizeTempoOnCompose' | 'randomizeTransposeOnCompose' | 'randomizeHarmonyOnCompose'): void {
     this.projects.updateSettings({ [field]: this.project()[field] === false });
   }
-  readonly key = computed(() => effectiveKey(this.project().key, this.project().transposeSemitones ?? 0));
+  readonly key = computed(() => effectiveKey(BASE_KEY, this.project().transposeSemitones ?? 0));
   private readonly generationFeedback = signal<{ project: unknown; message: string } | null>(null);
-  readonly generationMessage = computed(() => this.generationFeedback()?.project === this.project() ? this.generationFeedback()?.message : null);
+  readonly generationMessage = computed(() => this.generationFeedback()?.project === this.projects.projectWithoutVolumeChanges()
+    ? this.generationFeedback()?.message : null);
 
   generate(): void {
     const started = performance.now();
@@ -71,7 +73,7 @@ export class TransportDockComponent {
       }
       else if (this.preferences.restartPlaybackOnCompose()) this.playback.restartAfterCompose(this.project());
     }
-    this.generationFeedback.set(result === 'changed' ? null : { project: this.project(), message: result === 'invalid'
+    this.generationFeedback.set(result === 'changed' ? null : { project: this.projects.projectWithoutVolumeChanges(), message: result === 'invalid'
       ? `Compose cancelled. ${this.projects.generationError() ?? 'Generation conflicts with local settings.'} Previous arrangement kept.`
       : 'Settings already match the generation rules.' });
     // Include Angular's update, canvas drawing and the browser's next paint.
@@ -79,18 +81,27 @@ export class TransportDockComponent {
       console.log(`[Compose] ${(performance.now() - started).toFixed(1)} ms`);
     }, 0)), { injector: this.injector });
   }
-  readonly trackIds = computed(() => this.project().tracks.map(track => track.id));
   private readonly liveReloadEffect = effect(() => {
-    const project = this.project();
+    this.projects.projectWithoutVolumeChanges();
     const live = this.playback.liveEnabled();
     // Playback ticks must not trigger regeneration or subscribe this effect to position/state.
-    if (live) untracked(() => this.playback.reload(project));
+    if (live) untracked(() => this.playback.reload(this.project()));
+  });
+  private readonly masterVolume = computed(() => this.project().masterVolumePercent ?? 100);
+  private readonly masterVolumeEffect = effect(() => {
+    const volume = this.masterVolume();
+    untracked(() => this.playback.updateMasterVolume(volume));
+  });
+  private readonly tracks = computed(() => this.project().tracks);
+  private readonly trackVolumeEffect = effect(() => {
+    const tracks = this.tracks();
+    untracked(() => this.playback.syncTrackVolumes(tracks));
   });
   private readonly loopRangeEffect = effect(() => {
     const range = this.workspaceUi.sectionRange();
     untracked(() => this.playback.setLoopRange(range));
   });
-  private readonly projectTimeline = computed(() => resolveProjectTimeline(this.project()));
+  private readonly projectTimeline = computed(() => resolveProjectTimeline(this.projects.projectWithoutVolumeChanges()));
   readonly timeline = computed(() => this.playback.state() === 'stopped'
     ? this.projectTimeline() : this.playback.timeline() ?? this.projectTimeline());
   readonly totalBeats = computed(() => this.timeline().arrangementBounds.endBeat);
@@ -104,13 +115,17 @@ export class TransportDockComponent {
   });
 
   seek(event: MouseEvent): void {
+    if (event.detail > 0) this.progressPointerFocused = true;
     const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
     if (bounds.width <= 0) return;
     const fraction = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
     this.playback.seek(this.project(), this.timelineBounds().startBeat + fraction * this.timelineBeats());
   }
 
+  progressPointerFocused = false;
+
   seekKey(event: KeyboardEvent): void {
+    if (this.progressPointerFocused && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) return;
     const bounds = this.timelineBounds();
     const beat = event.key === 'Home' ? bounds.startBeat : event.key === 'End' ? bounds.endBeat
       : event.key === 'ArrowLeft' ? this.playback.beat() - 1 : event.key === 'ArrowRight' ? this.playback.beat() + 1 : null;

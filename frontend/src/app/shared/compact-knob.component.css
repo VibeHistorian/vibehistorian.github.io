@@ -10,9 +10,6 @@
 .coded { width: 58px; }
 .coded > vc-control-heading:first-child { justify-content: center; }
 
-/* Retain the face overlay position for future reroll locks */
-.coded .knob-status { position: var(--quick-knob-overlay-position, absolute); z-index: 2; grid-area: var(--quick-knob-overlay-area, auto); align-self: end; justify-self: center; top: var(--quick-knob-overlay-top, 50px); left: var(--quick-knob-overlay-left, 50%); transform: var(--quick-knob-overlay-transform, translateX(-50%)); width: 14px; height: 14px; }
-
 /* Native keyboard and pointer control */
 .compact-knob input { position: var(--quick-knob-overlay-position, absolute); grid-area: var(--quick-knob-overlay-area, auto); justify-self: center; top: var(--quick-knob-overlay-top, 22px); left: var(--quick-knob-overlay-left, 50%); width: 42px; height: 42px; margin: 0; transform: var(--quick-knob-overlay-transform, translateX(-50%)); opacity: 0; cursor: ns-resize; touch-action: none; }
 .compact-knob:has(input:focus-visible) .knob-face { border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--accent-outline), inset 0 0 0 2px var(--parameter-surface, var(--surface-base)); }
@@ -24,10 +21,17 @@
 .mini:has(input:focus-visible) .knob-face { box-shadow: 0 0 0 2px var(--accent-outline); }
 .mini .knob-face > span { width: 18px; height: 18px; padding: 0; overflow: visible; text-overflow: clip; font-size: 9px; }
 .mini input { top: 0; width: 24px; height: 24px; }
-.mini .mix-face { border-color: var(--knob-accent); }
-.mini .mix-face > span { color: var(--knob-accent); }
+.mini:not(:has(input:focus-visible)) .mix-face { border-color: color-mix(in srgb, var(--text-muted) 40%, var(--surface-low)); }
+.mini .mix-face > span { color: var(--text-subtle); }
 .mini .knob-value { font: 10px var(--font-ui); white-space: nowrap; }
 .mini.at-default .knob-face, .mini.at-default .knob-value { filter: brightness(var(--knob-default-brightness)); }
+
+/* Optional readout toggle */
+.knob-value-toggle { padding: 0; border: 0; background: transparent; cursor: pointer; }
+.knob-value-toggle[aria-pressed="true"] { color: var(--accent-primary); }
+.knob-value-toggle:hover { text-decoration: underline; }
+.knob-value-toggle:focus-visible { outline: 1px solid var(--border-focus); outline-offset: 1px; }
+.knob-value-toggle:disabled { cursor: default; }
 
 /* Named generation mini knobs */
 .named-mini { width: 48px; }
@@ -58,3 +62,28 @@
 /* Vertical labels beside transport knob faces */
 :host-context(vc-transport-dock) .dense > vc-control-heading { position: absolute; top: 20px; left: var(--transport-knob-label-left); width: 12px; height: 32px; writing-mode: vertical-rl; text-orientation: upright; font-size: 9px; line-height: 10px; }
 :host-context(vc-transport-dock) .dense .knob-face { margin-top: 20px; }
+
+/* Mini level control with its readout beside the face. */
+.mini.inline-value { width: auto; grid-template-columns: 24px minmax(30px, auto); align-items: center; gap: 4px; }
+.mini.inline-value .knob-value { justify-self: start; }
+.mini.inline-value input { left: 12px; }
+.pill > vc-control-heading { display: none; }
+.pill .knob-face { box-sizing: border-box; width: 100%; height: 15px; padding: 0; border-radius: 6px;
+  background: var(--surface-low); box-shadow: none; }
+.pill .knob-face > span { width: auto; height: auto; border: 0; background: none; font-size: 8px; }
+.pill input { inset: 0; width: 100%; height: 100%; transform: none; }
+
+.letter { width: 11px; height: 15px; }
+.letter > vc-control-heading { display: none; }
+.letter .knob-face { width: 100%; height: 15px; padding: 0; border: 1px solid transparent; border-radius: 3px; box-shadow: none;
+  --letter-fill: max(1px, var(--knob-fill));
+  background: linear-gradient(var(--surface-low), var(--surface-low)) padding-box,
+    linear-gradient(to top, var(--letter-accent, var(--accent-primary)) var(--letter-fill), var(--border-subtle) var(--letter-fill)) border-box; }
+.letter.at-default .knob-face { --letter-accent: var(--track-group-color, var(--accent-primary)); }
+.letter.at-default:not(.disabled) .knob-face {
+  --letter-accent: color-mix(in srgb, var(--track-group-color, var(--accent-primary)) 50%, transparent);
+}
+.letter .knob-face > span { width: auto; height: auto; padding: 0; border: 0; background: none; font: 9px var(--font-mono); }
+.letter.at-default .knob-face > span { color: var(--text-subtle); filter: brightness(var(--knob-default-brightness)); }
+.letter input { inset: 0; width: 100%; height: 100%; transform: none; }
+.letter:has(input:focus-visible) .knob-face { border-color: transparent; box-shadow: 0 0 0 1px var(--border-focus); }
