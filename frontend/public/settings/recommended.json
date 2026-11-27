@@ -1,0 +1,876 @@
+{
+  "kind": "vibecomposer-ui-preferences",
+  "schemaVersion": 1,
+  "composeBpmMin": 60,
+  "composeBpmMax": 100,
+  "compactHistory": true,
+  "recordingOtherTracks": true,
+  "recordingMode": "armed",
+  "recordingDiscardOnLoop": true,
+  "recordingLockGrid": false,
+  "recordingCountIn": true,
+  "recordingTick": true,
+  "keyboardNoteInput": true,
+  "keyboardMatchScale": true,
+  "midiPpq": 960,
+  "settingsExplainersAsTooltips": true,
+  "syncScoreMix": true,
+  "scoreChordGrid": false,
+  "scoreNoteShape": "instrument-log",
+  "shrinkPianoRollToVisibleNotes": false,
+  "scoreGhostNotes": true,
+  "scoreOutlineOtherTracks": true,
+  "patternSequencerRowsPerBar": true,
+  "restartPlaybackOnCompose": true,
+  "replaceCurrentProjectTab": false,
+  "replacePresetTracks": true,
+  "generateArrangementVariations": true,
+  "variationRerolls": {
+    "allowedKinds": [
+      "drum-end-fill",
+      "arp-subdivision-ramp",
+      "accompaniment-velocity-ramp",
+      "arp-end-fill",
+      "pre-drop-cut",
+      "melody-range",
+      "melody-speed",
+      "melody-direction",
+      "melody-register",
+      "arp-activity",
+      "arp-contour",
+      "arp-register",
+      "arp-density",
+      "bass-weight",
+      "chord-space",
+      "chord-transition",
+      "drum-activity",
+      "drum-density",
+      "drum-ghosts"
+    ],
+    "melodySpeedDelta": 15,
+    "velocityFallDelta": 20,
+    "strengths": {
+      "drum-end-fill": 4,
+      "arp-subdivision-ramp": 64,
+      "accompaniment-velocity-ramp": 15,
+      "arp-end-fill": 4,
+      "pre-drop-cut": 4,
+      "melody-range": 2,
+      "arp-activity": 1,
+      "arp-contour": 2,
+      "arp-density": 1,
+      "chord-transition": 25,
+      "drum-activity": 15,
+      "drum-density": 1
+    }
+  },
+  "rerollPresenceWithVariations": true,
+  "limitInstrumentsToPool": true,
+  "drumMapping": "auto",
+  "drumRerollMode": "kit",
+  "discardPhraseNotesOnMidiDrop": false,
+  "harmonyFollowsMode": "all",
+  "manualPhrasesFollowMode": true,
+  "exportNameFields": [
+    "date",
+    "time",
+    "key",
+    "bpm",
+    "seed"
+  ],
+  "quickSettings": {
+    "melody": [
+      "chordSpanFill",
+      "fillFlip",
+      "tension",
+      "ending",
+      "style",
+      "form",
+      "rhythm",
+      "hitsPerPattern",
+      "patternShift",
+      "patternFlip",
+      "customPattern",
+      "customDurations",
+      "customDurationChances",
+      "customDurationRandomWeighting",
+      "targetDirection",
+      "speed",
+      "chordNoteChoices",
+      "melodyPatternOffsets",
+      "patternFlexible",
+      "splitChance",
+      "pauseChance",
+      "swingPercent",
+      "transpose",
+      "velocityMin",
+      "velocityMax",
+      "manualTranspose",
+      "manualLength",
+      "manualOffset",
+      "manualDelayCount",
+      "manualDelayDuration",
+      "manualDelayVelocity",
+      "patternSeed",
+      "feedbackCount",
+      "feedbackDuration"
+    ],
+    "chords": [
+      "chordSpanFill",
+      "fillFlip",
+      "rhythm",
+      "hitsPerPattern",
+      "euclideanPulses",
+      "patternShift",
+      "patternFlip",
+      "customPattern",
+      "chordSpan",
+      "pauseChance",
+      "chordNotesStretch",
+      "stretchEnabled",
+      "strum",
+      "strumType",
+      "strumPauseChance",
+      "patternJoinMode",
+      "transitionChance",
+      "transitionSplit",
+      "voicing",
+      "noteLengthPercent",
+      "transpose",
+      "manualTranspose",
+      "manualLength",
+      "manualOffset",
+      "manualDelayCount",
+      "manualDelayDuration",
+      "manualDelayVelocity",
+      "patternSeed"
+    ],
+    "arpeggio": [
+      "chordSpanFill",
+      "fillFlip",
+      "rhythm",
+      "hitsPerPattern",
+      "euclideanPulses",
+      "patternShift",
+      "patternFlip",
+      "customPattern",
+      "customDurations",
+      "customDurationChances",
+      "customDurationRandomWeighting",
+      "chordSpan",
+      "patternRepeat",
+      "pauseChance",
+      "exceptionChance",
+      "chordNotesStretch",
+      "stretchEnabled",
+      "pattern",
+      "arpPatternRotate",
+      "arpPatternCustom",
+      "transpose",
+      "manualTranspose",
+      "manualLength",
+      "manualOffset",
+      "manualDelayCount",
+      "manualDelayDuration",
+      "manualDelayVelocity",
+      "patternSeed",
+      "feedbackCount",
+      "feedbackDuration"
+    ],
+    "bass": [
+      "chordSpanFill",
+      "fillFlip",
+      "rhythm",
+      "hitsPerPattern",
+      "euclideanPulses",
+      "patternShift",
+      "patternFlip",
+      "customPattern",
+      "customDurations",
+      "customDurationChances",
+      "customDurationRandomWeighting",
+      "chordSpan",
+      "noteVariation",
+      "octaveInterval",
+      "patternJoinMode",
+      "transpose",
+      "velocityMin",
+      "velocityMax",
+      "noteLengthMultiplier",
+      "manualTranspose",
+      "manualLength",
+      "manualOffset",
+      "manualDelayCount",
+      "manualDelayDuration",
+      "manualDelayVelocity",
+      "patternSeed",
+      "offset"
+    ],
+    "drums": [
+      "chordSpanFill",
+      "fillFlip",
+      "rhythm",
+      "hitsPerPattern",
+      "euclideanPulses",
+      "patternShift",
+      "patternFlip",
+      "customPattern",
+      "velocityMin",
+      "velocityMax",
+      "chordSpan",
+      "pauseChance",
+      "exceptionChance",
+      "swingPercent",
+      "ghosts",
+      "manualTranspose",
+      "manualLength",
+      "manualOffset",
+      "manualDelayCount",
+      "manualDelayDuration",
+      "manualDelayVelocity",
+      "patternSeed"
+    ]
+  },
+  "appearance": {
+    "arrangementCellBrightness": 0,
+    "arrangementNoteBrightness": -10,
+    "scoreRowBrightness": 0,
+    "scoreGridBrightness": -50,
+    "windowWidthLimit": "none",
+    "panelLayout": "spacious",
+    "resetAdjustments": false,
+    "progressiveTrackColoring": true,
+    "colorAdjustments": {
+      "brightness": 0,
+      "hueShift": 0,
+      "saturation": 0
+    },
+    "colorAdjustmentScopes": {
+      "brightness": "all",
+      "hueShift": "all",
+      "saturation": "all"
+    },
+    "themeColors": {
+      "background": "#161919",
+      "surface": "#222a2f",
+      "appHeading": "#203d4b",
+      "inspector": "#2c3033",
+      "transportDock": "#25292c",
+      "roleGroups": "#313535",
+      "text": "#ffffff",
+      "border": "#6983a4",
+      "accent": "#3ee3fa"
+    },
+    "uiColors": {
+      "--compose-accent": "#f2b544",
+      "--generation-symbol-color": "#102a2a",
+      "--mix-boost-accent": "#d22827",
+      "--mix-mute-active": "#ffff32",
+      "--mix-solo-active": "#91ff28",
+      "--parameter-timing": "#70839c",
+      "--parameter-rhythm": "#418c91",
+      "--parameter-pitch": "#7e70a6",
+      "--parameter-shape": "#a47659",
+      "--parameter-dynamics": "#858f50",
+      "--parameter-structure": "#5b819d",
+      "--parameter-other": "#6a7b8c",
+      "--color-danger": "#ff9fb5",
+      "--color-danger-bright": "#ffb8c8",
+      "--color-warning": "#ffc66b"
+    },
+    "fonts": {
+      "ui": "'DM Sans', sans-serif",
+      "heading": "'DM Sans', sans-serif",
+      "mono": "'DM Mono', monospace"
+    },
+    "roleColors": {
+      "melody": "#d200fb",
+      "chords": "#43e043",
+      "arpeggio": "#fe7301",
+      "bass": "#00c2ff",
+      "drums": "#ffc600"
+    }
+  },
+  "shortcuts": {
+    "togglePhraseRecording": [
+      {
+        "kind": "key",
+        "input": "`",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "cancelPhraseRecording": [
+      {
+        "kind": "key",
+        "input": "`",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "recordRhythm": [
+      {
+        "kind": "key",
+        "input": "`",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "extendSections": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "rangeSections": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "freeGrid": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "retainPitch": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "scaleNoteVelocity": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "addNote": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "addNoteFree": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "controlWheel": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "controlFineWheel": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "controlReset": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "controlFreeze": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "controlUnfreeze": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "fineDrag": [
+      {
+        "kind": "modifier",
+        "input": "held",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "playback": [
+      {
+        "kind": "key",
+        "input": " ",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "undo": [
+      {
+        "kind": "key",
+        "input": "z",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "redo": [
+      {
+        "kind": "key",
+        "input": "y",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      },
+      {
+        "kind": "key",
+        "input": "z",
+        "ctrl": true,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "overviewZoom": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "presence": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      },
+      {
+        "kind": "key",
+        "input": "i",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "reroll": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "reset": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "duplicateSection": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "removeSection": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "clearSections": [
+      {
+        "kind": "key",
+        "input": "escape",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "zoomTime": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "editScoreNote": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "selectScoreNoteTrack": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "zoomPitch": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": false,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "panTime": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "panPitch": [
+      {
+        "kind": "wheel",
+        "input": "scroll",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "selectAllNotes": [
+      {
+        "kind": "key",
+        "input": "a",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "copyNotes": [
+      {
+        "kind": "key",
+        "input": "c",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "pasteNotes": [
+      {
+        "kind": "key",
+        "input": "v",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "transposeNotes": [
+      {
+        "kind": "key",
+        "input": "t",
+        "ctrl": false,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "deleteNotes": [
+      {
+        "kind": "key",
+        "input": "delete",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      },
+      {
+        "kind": "key",
+        "input": "backspace",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "seek": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "boxSelect": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "deleteNote": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "boxExtend": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "splitNote": [
+      {
+        "kind": "mouse",
+        "input": "2",
+        "ctrl": false,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "shapePitch": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": true,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "shapeVelocity": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "dragVelocity": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": false,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "applyPhrase": [
+      {
+        "kind": "mouse",
+        "input": "1",
+        "ctrl": false,
+        "shift": false,
+        "alt": false
+      }
+    ],
+    "dragDuration": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": false,
+        "shift": true,
+        "alt": true
+      }
+    ],
+    "scaleNoteSelection": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": true,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "dragPitch": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": true,
+        "shift": true,
+        "alt": false
+      }
+    ],
+    "trimStart": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": true,
+        "shift": false,
+        "alt": true
+      }
+    ],
+    "duplicateNotes": [
+      {
+        "kind": "mouse",
+        "input": "0",
+        "ctrl": true,
+        "shift": false,
+        "alt": false
+      }
+    ]
+  },
+  "sectionTypeChances": {
+    "INTRO": {
+      "melody": 20,
+      "bass": 10,
+      "chords": 40,
+      "arpeggio": 25,
+      "drums": 20
+    },
+    "VERSE1": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 30,
+      "arpeggio": 25,
+      "drums": 40
+    },
+    "VERSE2": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 40,
+      "arpeggio": 50,
+      "drums": 50
+    },
+    "VERSE3": {
+      "melody": 50,
+      "bass": 80,
+      "chords": 40,
+      "arpeggio": 70,
+      "drums": 60
+    },
+    "CHORUS1": {
+      "melody": 50,
+      "bass": 90,
+      "chords": 50,
+      "arpeggio": 35,
+      "drums": 60
+    },
+    "CHORUS2": {
+      "melody": 65,
+      "bass": 100,
+      "chords": 60,
+      "arpeggio": 50,
+      "drums": 70
+    },
+    "HALF_CHORUS": {
+      "melody": 0,
+      "bass": 100,
+      "chords": 60,
+      "arpeggio": 50,
+      "drums": 80
+    },
+    "BREAKDOWN": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 60,
+      "arpeggio": 25,
+      "drums": 40
+    },
+    "CHILL": {
+      "melody": 10,
+      "bass": 30,
+      "chords": 70,
+      "arpeggio": 70,
+      "drums": 10
+    },
+    "BUILDUP1": {
+      "melody": 40,
+      "bass": 40,
+      "chords": 10,
+      "arpeggio": 20,
+      "drums": 70
+    },
+    "BUILDUP2": {
+      "melody": 65,
+      "bass": 60,
+      "chords": 20,
+      "arpeggio": 40,
+      "drums": 90
+    },
+    "CHORUS3": {
+      "melody": 80,
+      "bass": 100,
+      "chords": 80,
+      "arpeggio": 80,
+      "drums": 85
+    },
+    "CLIMAX": {
+      "melody": 100,
+      "bass": 100,
+      "chords": 100,
+      "arpeggio": 100,
+      "drums": 100
+    },
+    "OUTRO": {
+      "melody": 50,
+      "bass": 70,
+      "chords": 60,
+      "arpeggio": 40,
+      "drums": 10
+    }
+  }
+}
