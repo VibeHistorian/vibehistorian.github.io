@@ -9,6 +9,7 @@ import type { LiveMidiNote } from '../../core/audio/midi-input.service';
 import { LiveRecordingComponent } from '../recording/live-recording.component';
 import { recordedSegments, keyboardLabels, type RecordedSpan, type RecordingPitch } from '../../core/audio/live-recording';
 import { SelectComponent } from '../../shared/select.component';
+import { CompactKnobComponent } from '../../shared/compact-knob.component';
 import { afterNextRender, Injector, ChangeDetectionStrategy, Component, HostListener, input, output, computed, inject, signal, TemplateRef, viewChild } from '@angular/core';
 import { DOCUMENT, TitleCasePipe } from '@angular/common';
 import { Dialog } from '@angular/cdk/dialog';
@@ -22,7 +23,7 @@ import { applyPhraseGlideEdits, clipGlideSegments, EMPTY_PHRASE_GLIDES, GLIDE_LA
   PITCH_GLIDE_SEMITONES, replaceGlideSegments, shiftGlideSegments, type GlideLane, type GlideSegment,
   type TrackGlides } from '../../core/music/phrase-glides';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
-import { PhraseEditHistory, phraseNotesEqual, snapMidiToScale, type PhraseEditSnapshot } from '../../core/music/phrase-edit';
+import { PhraseEditHistory, phraseNotesEqual, snapMidiToScale, snapPhraseNoteStart, type PhraseEditSnapshot } from '../../core/music/phrase-edit';
 import { BASE_KEY, getDiatonicChords, getPitchClass } from '../../core/music/harmony';
 import { ProjectService } from '../../core/project/project.service';
 import { WorkspaceUiService } from '../../core/ui/workspace-ui.service';
@@ -31,10 +32,11 @@ import { fitImportedMidi, scaleTranslation, type NoteHarmony } from '../../core/
 import { isEditingText } from '../../shared/keyboard-shortcuts';
 import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
 import { MAX_MIDI_IMPORT_BYTES } from '../../core/music/midi-import-limits';
-import { generatePhraseMidi } from '../../core/music/midi-export';
+import { exportPhraseMidi, type MidiExportResult } from '../../core/music/midi-export';
+import type { MidiExportRouting } from '../../core/music/midi-export-routing';
 import { downloadProjectFile } from '../../core/project/download-file';
 import { exportFilename, safeExportName } from '../../core/project/export-filename';
-import { sectionPhraseBounds } from '../../core/music/phrase-bounds';
+import { includeNoteBounds, sectionPhraseBounds } from '../../core/music/phrase-bounds';
 import { sectionChordDurations, sectionDurationBeats, sectionProject, sectionTranspose } from '../../core/music/section-context';
 
 
@@ -42,7 +44,7 @@ export interface PhraseDraftNote extends PhraseNote { readonly trackId: string; 
 
 @Component({
   selector: 'vc-edit-workspace',
-  imports: [TooltipDirective, LiveRecordingComponent, SelectComponent, TitleCasePipe],
+  imports: [TooltipDirective, LiveRecordingComponent, SelectComponent, CompactKnobComponent, TitleCasePipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './edit-workspace.component.html',
   styleUrl: './edit-workspace.component.css',
@@ -133,6 +135,10 @@ export class EditWorkspaceComponent {
   finishRecording(): void {
     if (this.recordingActive) {
       this.recordingActive = false;
+      if (this.lastRecordingIds.length) {
+        const draftIds = new Set(this.draftNotes().map(note => note.id));
+        this.selectNotes(this.lastRecordingIds.filter(id => draftIds.has(id)).reverse());
+      }
       this.record();
     }
     for (const release of this.liveVoices.values()) { try { release(); } catch { /* Continue releasing the other voices. */ } }
@@ -157,8 +163,13 @@ export class EditWorkspaceComponent {
   private drawnDrumTrackForPitch(midi: number): CompositionTrack | undefined {
     const selected = this.selectedTrack();
     if (selected.role !== 'drums') return undefined;
-    if (selected.generatorSettings.pitch === midi) return selected;
-    return this.editedTracks().find(track => track.role === 'drums' && track.generatorSettings.pitch === midi);
+    const pitchMatches = (track: CompositionTrack) => track.role === 'drums'
+      && (track.drumSlotPitch ?? track.generatorSettings.pitch) === midi;
+    if (pitchMatches(selected)) return selected;
+    const dedicated = this.editedTracks().find(pitchMatches);
+    if (dedicated) return dedicated;
+    const existing = this.notes().find(note => note.midi === midi);
+    return this.editedTracks().find(track => track.role === 'drums' && track.drumSlotPitch !== undefined && track.id === existing?.trackId);
   }
   readonly preferActionShortcut = (event: KeyboardEvent): boolean => this.canPasteNotes() && this.preferences.matchesShortcut('pasteNotes', event)
     || this.selectedNoteIds().length > 0
@@ -172,13 +183,14 @@ export class EditWorkspaceComponent {
   });
   readonly phrasePlayheadBeat = computed(() => this.audio.beat() - this.recordingBackingContext().startBeat);
   readonly recordingBackingContext = computed(() => ({ project: this.project(),
+    tempoBpm: this.section()?.context?.tempoBpm ?? this.project().tempoBpm,
     startBeat: (resolveProjectTimeline(this.project()).sections.find(section => section.sectionId === this.sectionId())?.startBeat ?? 0) + this.phraseStartBeat(),
     trackIds: this.editedTracks().map(track => track.id) }));
   readonly keyboardScale = computed(() => this.selectedPart() === 'drums' ? [] : this.scalePitchClasses());
   readonly keyboardTonic = computed(() => 36 + this.snappingHarmony().tonic);
   readonly keyboardLabels = computed(() => this.selectedPart() !== 'drums' && this.preferences.preferences().keyboardNoteInput
     ? keyboardLabels(this.preferences.preferences().keyboardMatchScale ? this.keyboardScale() : [], this.keyboardTonic()) : []);
-  readonly gridSelectOptions = computed(() => this.gridChoices.map(grid => ({ value: grid, label: String(grid === 1 / 6 ? '1/6' : grid === 1 / 3 ? '1/3' : grid === 2 / 3 ? '2/3' : grid === 4 / 3 ? '4/3' : grid) })));
+  readonly gridSelectOptions = computed(() => this.timingGridOptions.map(({ value }) => ({ value, label: String(value === 1 / 6 ? '1/6' : value === 1 / 3 ? '1/3' : value === 2 / 3 ? '2/3' : value === 4 / 3 ? '4/3' : value) })));
 
   readonly projects = inject(ProjectService);
   private readonly preferences = inject(UiPreferencesService);
@@ -200,8 +212,9 @@ export class EditWorkspaceComponent {
   readonly cancelled = output<void>();
   readonly drumVoices = computed(() => {
     if (this.selectedPart() !== 'drums') return [];
-    return [...new Set([...this.editedTracks().flatMap(track => track.role === 'drums' ? [track.generatorSettings.pitch] : []), ...this.notes().map(note => note.midi)])]
-      .sort((left, right) => left - right).map(midi => ({ midi, label: this.midi.drumLabel(midi, this.project().drumSlots) }));
+    return [...new Set([...this.editedTracks().flatMap(track => track.role === 'drums'
+      ? [track.drumSlotPitch ?? track.generatorSettings.pitch] : []), ...this.notes().map(note => note.midi)])]
+      .sort((left, right) => left - right).map(midi => ({ midi, label: this.noteName(midi) }));
   });
   readonly selectedTrack = computed<CompositionTrack>(() => this.project().tracks.find((track) => track.id === this.workspaceUi.selectedTrackId())
     ?? this.project().tracks[0]);
@@ -211,17 +224,19 @@ export class EditWorkspaceComponent {
     equal: (left, right) => left.length === right.length && left.every((id, index) => id === right[index]),
   });
   readonly drumInputTracks = computed(() => this.selectedPart() === 'drums'
-    ? this.editedTracks().flatMap(track => track.role === 'drums' ? [{ trackId: track.id, midi: track.generatorSettings.pitch }] : [])
+    ? this.editedTracks().flatMap(track => track.role === 'drums'
+      ? [{ trackId: track.id, midi: track.drumSlotPitch ?? track.generatorSettings.pitch }] : [])
     : null);
   readonly selectedPart = computed<ArrangedPart>(() => this.selectedTrack().role);
   readonly tracks = computed(() => tracksInRoleOrder(this.project().tracks));
   readonly generationAvailable = computed(() => PART_GENERATION_AVAILABLE[this.selectedPart()]);
   readonly applyError = signal<string | null>(null);
+  readonly phraseMidiWarning = signal<{ text: string; retry: boolean } | null>(null);
   readonly midiDragOver = signal(false);
   readonly freeTranspose = signal(0);
   private noteInsert: AbortController | null = null;
 
-  private phraseExport(): { bytes: Uint8Array<ArrayBuffer>; name: string } {
+  private phraseExport(routing: MidiExportRouting): MidiExportResult & { name: string } {
     const project = this.project();
     const section = project.arrangement.find(section => section.id === this.sectionId());
     const context = sectionProject(project, section);
@@ -231,14 +246,20 @@ export class EditWorkspaceComponent {
     const tracks = this.editedTracks().map(track => ({ track,
       notes: notes.filter(note => note.trackId === track.id), glides: this.draftGlides()[track.id],
     }));
-    return { name, bytes: new Uint8Array(generatePhraseMidi(name, context.tempoBpm, tracks, this.phraseBeats(), this.midi.drumMapping(), this.preferences.midiPpq(), resolvedDrumSlots(project, tracks.filter(({ track }) => track.role === 'drums').flatMap(({ notes }) => notes.map(note => note.midi))))) };
+    const pitches = tracks.filter(({ track }) => track.role === 'drums' && track.drumSlotPitch === undefined)
+      .flatMap(({ notes }) => notes.map(note => note.midi));
+    const slots = resolvedDrumSlots(project, pitches);
+    return { name, ...exportPhraseMidi(name, context.tempoBpm, tracks,
+      this.midi.drumMapping(), this.preferences.midiPpq(), slots, routing) };
   }
 
-  exportPhrase(): void {
+  exportPhrase(routing: MidiExportRouting = 'project'): void {
+    this.phraseMidiWarning.set(null);
     try {
-      const { bytes, name } = this.phraseExport();
+      const { bytes, name, warning } = this.phraseExport(routing);
       downloadProjectFile(new Blob([bytes], { type: 'audio/midi' }), name, 'mid');
       this.applyError.set(null);
+      if (warning) this.phraseMidiWarning.set({ text: warning, retry: routing === 'project' });
     } catch (error) {
       this.applyError.set(error instanceof Error ? `Could not export phrase: ${error.message}` : 'Could not export phrase.');
     }
@@ -426,7 +447,7 @@ export class EditWorkspaceComponent {
   readonly changedTracks = computed(() => {
     this.historyRevision();
     return this.editedTracks().filter(track => this.restoredTrackIds().includes(track.id)
-      || !phraseNotesEqual(this.draftNotes().filter(note => note.trackId === track.id), this.baselineNotes.filter(note => note.trackId === track.id)));
+      || !phraseNotesEqual(this.draftNotes().filter(note => note.trackId === track.id), this.baselineNotes().filter(note => note.trackId === track.id)));
   });
   private markManual(trackIds: readonly string[]): void {
     this.restoredTrackIds.update(ids => ids.filter(id => !trackIds.includes(id)));
@@ -442,7 +463,22 @@ export class EditWorkspaceComponent {
   private snapPitch(midi: number): number {
     return this.snapToScale() && this.selectedPart() !== 'drums' ? snapMidiToScale(midi, this.scalePitchClasses()) : midi;
   }
-  readonly gridChoices = [0.125, 1 / 6, 0.25, 1 / 3, 0.5, 2 / 3, 1, 4 / 3, 2, 4];
+  readonly timingGridOptions = [
+    { value: 0.125, label: '1/32 note' },
+    { value: 1 / 6, label: '1/16 triplet' },
+    { value: 0.25, label: '1/16 note' },
+    { value: 1 / 3, label: '1/8 triplet' },
+    { value: 0.5, label: '1/8 note' },
+    { value: 2 / 3, label: '1/4 triplet' },
+    { value: 1, label: '1/4 note' },
+    { value: 4 / 3, label: '1/2 triplet' },
+    { value: 2, label: '1/2 note' },
+    { value: 4, label: 'Whole note' },
+  ];
+  readonly timingGrid = signal(0.5);
+  readonly swingPercent = signal(50);
+  readonly quantizeStrength = signal(100);
+  readonly canApplyTiming = computed(() => this.selectedNote() !== null && !this.recorder()?.running());
   readonly transposeOpen = signal(false);
   readonly transposeAmount = signal(0);
   readonly historyRevision = signal(0);
@@ -465,6 +501,25 @@ export class EditWorkspaceComponent {
     return { startBeat: this.phraseStartBeat() === 0 ? bounds.startBeat : 0,
       endBeat: this.phraseBeats() + (this.phraseStartBeat() + this.phraseBeats() >= sectionEnd ? bounds.endBeat - sectionEnd : 0) };
   });
+  readonly draftBounds = computed(() => this.boundsForNotes(this.baselineNotes()), {
+    equal: (left, right) => left.startBeat === right.startBeat && left.endBeat === right.endBeat,
+  });
+
+  private boundsForNotes(notes: readonly PhraseNote[]): { startBeat: number; endBeat: number } {
+    const bounds = this.editBounds();
+    const extent = includeNoteBounds(bounds, notes);
+    return { startBeat: bounds.startBeat < 0 ? extent.startBeat : bounds.startBeat,
+      endBeat: bounds.endBeat > this.phraseBeats() ? extent.endBeat : bounds.endBeat };
+  }
+
+  private ownsDraftOnset(startBeat: number): boolean {
+    const beat = startBeat - this.phraseStartBeat();
+    const bounds = this.editBounds();
+    // At a section edge include every pickup or tail the section already owns.
+    return (bounds.startBeat < 0 || beat >= bounds.startBeat)
+      && (bounds.endBeat > this.phraseBeats() || beat < bounds.endBeat);
+  }
+
   readonly draftNotes = signal<PhraseDraftNote[]>([]);
   readonly draftReady = signal(false);
   readonly laneOptions = [
@@ -552,11 +607,15 @@ export class EditWorkspaceComponent {
   })).sort((left, right) => left.startBeat - right.startBeat || left.midi - right.midi));
   readonly displayNotes = this.notes;
   readonly selectedNote = computed(() => this.displayNotes().find((note) => note.id === this.selectedNoteId()) ?? null);
+  readonly selectedNoteBounds = computed(() => {
+    const note = this.selectedNote();
+    return note ? includeNoteBounds(this.editBounds(), [note]) : this.editBounds();
+  });
   readonly isEdited = computed(() => hasManualPhrase(this.selectedTrack())
     || this.project().arrangement.find(section => section.id === this.sectionId())?.trackPhrases?.[this.selectedTrack().id] !== undefined);
   readonly noteCount = computed(() => this.notes().length);
   private newNoteId = 0;
-  private baselineNotes: readonly PhraseDraftNote[] = [];
+  private readonly baselineNotes = signal<readonly PhraseDraftNote[]>([]);
   private readonly restoredTrackIds = signal<readonly string[]>([]);
 
   ngOnInit(): void {
@@ -625,21 +684,52 @@ export class EditWorkspaceComponent {
   }
   setTranspose(event: Event): void { this.transposeAmount.set(Number((event.target as HTMLInputElement).value)); }
   setGrid(selection: string): void { this.snapBeats.set(Number(selection)); }
+  setTimingGrid(selection: string): void {
+    const grid = Number(selection);
+    if (this.timingGridOptions.some(option => option.value === grid)) this.timingGrid.set(grid);
+  }
+  applyTiming(mode: 'swing' | 'quantize'): void {
+    if (!this.canApplyTiming()) return;
+    const selected = new Set(this.selectedNoteIds());
+    const grid = this.timingGrid();
+    const bounds = this.editBounds();
+    const strength = mode === 'quantize' ? this.quantizeStrength() : 100;
+    const swing = mode === 'swing' ? this.swingPercent() : 50;
+    const changedTracks = new Set<string>();
+    const notes = this.draftNotes().map(note => {
+      if (!selected.has(note.id)) return note;
+      const startBeat = snapPhraseNoteStart(note, grid, strength, swing, includeNoteBounds(bounds, [note]));
+      if (startBeat === note.startBeat) return note;
+      changedTracks.add(note.trackId);
+      return { ...note, startBeat };
+    });
+    if (!changedTracks.size) return;
+    this.draftNotes.set(notes);
+    this.markManual([...changedTracks]);
+    this.record();
+  }
   splitNotes(position: { id: string; beat: number }): void {
     const ids = this.selectedNoteIds().includes(position.id) ? this.selectedNoteIds() : [position.id];
+    const bounds = this.editBounds();
+    if (position.beat < bounds.startBeat || position.beat >= bounds.endBeat) return;
+    const changedTracks = new Set<string>();
     const next = this.notes().flatMap(note => {
       const end = note.startBeat + note.durationBeats;
-      if (!ids.includes(note.id) || position.beat <= note.startBeat || position.beat >= end) return [note];
+      if (!ids.includes(note.id) || position.beat <= note.startBeat || position.beat >= end || end > bounds.endBeat) return [note];
+      changedTracks.add(note.trackId);
       return [{ ...note, durationBeats: position.beat - note.startBeat },
         { ...note, id: this.makeNoteId(), startBeat: position.beat, durationBeats: end - position.beat }];
     });
-    if (this.editedTracks().some(track => next.filter(note => note.trackId === track.id).length > 2048)) return;
-    this.markManual(this.notes().filter(note => ids.includes(note.id)).map(note => note.trackId));
+    if (!changedTracks.size || this.editedTracks().some(track => next.filter(note => note.trackId === track.id).length > 2048)) return;
+    this.markManual([...changedTracks]);
     this.setDisplayNotes(next);
     this.record();
   }
   replaceNotes(notes: readonly PhraseNote[], duplicate = false): void {
     if (!notes.length) return;
+    const bounds = this.editBounds();
+    if (duplicate && notes.some(note => note.startBeat < bounds.startBeat || note.startBeat >= bounds.endBeat
+      || note.durationBeats > bounds.endBeat - note.startBeat)) return;
     if (duplicate && this.editedTracks().some(track => this.notes().filter(note => note.trackId === track.id).length
       + notes.filter(note => this.notes().find(existing => existing.id === note.id)?.trackId === track.id).length > 2048)) return;
     if (duplicate) {
@@ -660,7 +750,12 @@ export class EditWorkspaceComponent {
   }
 
   noteName(midi: number): string {
-    if (this.selectedPart() === 'drums') return this.midi.drumLabel(midi, this.project().drumSlots);
+    if (this.selectedPart() === 'drums') {
+      const track = this.drawnDrumTrackForPitch(midi);
+      const slots = this.project().drumSlots;
+      const slot = track?.role === 'drums' && track.drumSlotPitch !== undefined ? slots?.[track.drumSlotPitch] : undefined;
+      return this.midi.drumLabel(midi, slot === undefined ? slots : { [midi]: slot });
+    }
     const names = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
     return `${names[midi % 12]}${Math.floor(midi / 12) - 1}`;
   }
@@ -671,10 +766,11 @@ export class EditWorkspaceComponent {
     const value = field === 'startBeat' ? inputValue - 1 : field === 'midi' && Number.isInteger(inputValue) && inputValue >= 0 && inputValue <= 127 ? this.snapPitch(inputValue) : inputValue;
     if (!selected || !Number.isFinite(value)) return;
 
+    const bounds = this.selectedNoteBounds();
     const valid = field === 'midi' ? Number.isInteger(value) && value >= 0 && value <= 127
       : field === 'velocity' ? Number.isInteger(value) && value >= 1 && value <= 127
-        : field === 'startBeat' ? value >= this.editBounds().startBeat && value + selected.durationBeats <= this.editBounds().endBeat
-          : value > 0 && selected.startBeat + value <= this.editBounds().endBeat;
+        : field === 'startBeat' ? value >= bounds.startBeat && value + selected.durationBeats <= bounds.endBeat
+          : value > 0 && selected.startBeat + value <= bounds.endBeat;
     if (!valid) {
       (event.target as HTMLInputElement).value = String(field === 'startBeat' ? selected.startBeat + 1 : selected[field]);
       return;
@@ -736,9 +832,8 @@ export class EditWorkspaceComponent {
   }
   applyLocalChanges(): void { if (this.sectionId()) this.commitChanges('local'); }
   applyChanges(): void { this.commitChanges('global'); }
-  private phraseRange(): Omit<PhraseRangeEdit, 'notes'> {
+  private phraseRange(bounds = this.editBounds()): Omit<PhraseRangeEdit, 'notes'> {
     const startBeat = this.section() ? this.phraseStartBeat() : 0;
-    const bounds = this.editBounds();
     return { startBeat, endBeat: startBeat + this.phraseBeats(),
       ...(bounds.startBeat < 0 ? { pickupBeats: -bounds.startBeat } : {}),
       ...(bounds.endBeat > this.phraseBeats() ? { tailBeats: bounds.endBeat - this.phraseBeats() } : {}),
@@ -756,9 +851,7 @@ export class EditWorkspaceComponent {
       const draft = this.draftNotes().filter(note => note.trackId === track.id);
       if (!local && this.restoredTrackIds().includes(track.id)) return { trackId: track.id, notes: null };
       const source = local && section ? this.sectionDraftNotes(sourceProject, section.id, track.id) : [];
-      const start = this.phraseStartBeat() + this.editBounds().startBeat;
-      const end = this.phraseStartBeat() + this.editBounds().endBeat;
-      const preserved = source.filter(note => note.startBeat < start || note.startBeat >= end);
+      const preserved = source.filter(note => !this.ownsDraftOnset(note.startBeat));
       const savedDraft = mode ? convertManualPhrase(draft, mode.to, mode.from) : draft;
       const changed = savedDraft.map(note => ({ ...note, startBeat: note.startBeat + (section ? this.phraseStartBeat() : 0) }));
       const ids = new Set<string>();
@@ -767,8 +860,11 @@ export class EditWorkspaceComponent {
         return { id, midi: note.midi, startBeat: note.startBeat,
           durationBeats: note.durationBeats, velocity: note.velocity };
       });
-      return { trackId: track.id, ...(local && section ? { sectionId: section.id } : {}), notes,
-        ...(!local ? { range } : {}) };
+      if (local && section) return { trackId: track.id, sectionId: section.id, notes };
+      const bounds = this.editBounds();
+      const overflow = this.baselineNotes().filter(note => note.trackId === track.id
+        && (note.startBeat < bounds.startBeat || note.startBeat >= bounds.endBeat));
+      return { trackId: track.id, notes, range: this.phraseRange(this.boundsForNotes(overflow)) };
     });
     const glides = this.changedGlides().map(({ trackId, lane, segments }) => {
       const scoped = Object.hasOwn(section?.trackGlides ?? {}, trackId) ? section!.trackGlides![trackId] : undefined;
@@ -826,10 +922,9 @@ export class EditWorkspaceComponent {
     const initialBeat = this.initialNoteBeat();
     let selectedId: string | undefined;
     let closestDistance = Infinity;
-    this.baselineNotes = tracks.flatMap(candidate => {
+    this.baselineNotes.set(tracks.flatMap(candidate => {
       const source = section ? this.sectionDraftNotes(sourceProject, section.id, candidate.id)
-        .filter(note => note.startBeat >= this.phraseStartBeat() + this.editBounds().startBeat
-          && note.startBeat < this.phraseStartBeat() + this.editBounds().endBeat)
+        .filter(note => this.ownsDraftOnset(note.startBeat))
         .map(note => ({ ...note, startBeat: note.startBeat - this.phraseStartBeat() }))
         : phraseForTrack(sourceProject, sourceProject.tracks.find(sourceTrack => sourceTrack.id === candidate.id)!);
       return source.map(note => {
@@ -844,8 +939,8 @@ export class EditWorkspaceComponent {
         }
         return { ...note, id, trackId: candidate.id };
       });
-    });
-    this.draftNotes.set([...this.baselineNotes]);
+    }));
+    this.draftNotes.set([...this.baselineNotes()]);
     this.loadGlideDraft(tracks, section);
     this.restoredTrackIds.set([]);
     this.selectedNoteIds.set(selectedId === undefined ? [] : [selectedId]);

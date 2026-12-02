@@ -6,7 +6,7 @@ import type { TrackGenerationPolicies, InstrumentGenerationPolicy } from '../mus
 import type { ArrangementSection } from './arrangement.model';
 import type { CompositionTrack } from './track.model';
 
-export const PROJECT_SCHEMA_VERSION = 13;
+export const PROJECT_SCHEMA_VERSION = 14;
 
 export interface CompositionProject {
   readonly drumSlots?: import('../music/drum-instruments').DrumSlots;
@@ -14,6 +14,7 @@ export interface CompositionProject {
   readonly midiPadding?: Readonly<Partial<Record<ArrangedPart, number>>>;
   readonly harmonySettings?: import('../music/harmony-voicing').HarmonySettings;
   readonly melodyGlobal?: MelodyGlobalSettings;
+  readonly behaviorSettings?: Partial<import('./project-settings').ProjectBehaviorSettings>;
   readonly schemaVersion: typeof PROJECT_SCHEMA_VERSION;
   readonly name: string;
   readonly scale: ScaleMode;
@@ -23,11 +24,12 @@ export interface CompositionProject {
   readonly soundbankName?: string;
   readonly tempoBpm: number;
   readonly randomizeTempoOnCompose?: boolean;
+  readonly randomizeModeOnCompose?: boolean;
   readonly randomizeHarmonyOnCompose?: boolean;
   readonly randomizeArrangementOnCompose?: boolean;
   readonly arrangementPreview?: boolean;
   readonly arrangementManual?: boolean;
-  /** Musical policy for future variations; generation switches belong to UI preferences. */
+  /** Musical policy for future variations. */
   readonly arrangementVariationPolicy?: import('../music/arrangement-variation.model').VariationPolicy;
   readonly randomizeTransposeOnCompose?: boolean;
   /** Decimal text preserves Java long seeds when JSON is exported or persisted. */

@@ -1,4 +1,4 @@
-@if (projects.generationError() || projects.persistenceError()) {
+@if (projects.generationError() || projects.persistenceError() || projects.historyRecoveryWarning()) {
   <div class="workspace-alerts">
     @if (projects.generationError(); as error) {
       <div class="workspace-alert" role="alert">
@@ -9,13 +9,20 @@
     @if (projects.persistenceError(); as error) {
       <div class="workspace-alert" role="alert">{{ error }}</div>
     }
+    @if (projects.historyRecoveryWarning(); as warning) {
+      <div class="workspace-alert" role="alert">
+        <span>{{ warning }}</span>
+        <button type="button" (click)="projects.dismissHistoryRecoveryWarning()" aria-label="Dismiss history recovery warning">Dismiss</button>
+      </div>
+    }
   </div>
 }
 <section class="workspace-canvas" [class.quick-layout-editing]="preferences.editingQuickSettings()" aria-label="Song workspace" (pointerdown)="beginEmptyMiddleClick($event)" (pointerup)="endEmptyMiddleClick($event)" (pointercancel)="cancelEmptyMiddleClick()" (auxclick)="applyOnEmptyMiddleClick($event)">
   <aside class="track-browser" aria-label="Tracks">
     <div class="track-groups">
       @for (group of roles; track group.role) {
-        <section class="track-group" [class]="'track-group ' + group.role" [class.group-selected]="selectedRole() === group.role">
+        <section class="track-group" [class]="'track-group ' + group.role" [class.group-selected]="selectedRole() === group.role"
+          [attr.id]="$first ? 'first-track-role' : null">
           <header class="group-heading">
             <button type="button" class="group-select" [disabled]="editing()" [attr.aria-pressed]="selectedRole() === group.role" [attr.aria-expanded]="!isGroupCollapsed(group.role)" (click)="selectRoleHeading(group.role)"
               [attr.aria-label]="group.name" [vcTooltip]="group.name + ' — Select role; middle-click to solo only this role'" (mousedown)="preventSelectionScroll($event)" (auxclick)="soloSelection($event, roleTrackIds(group.role))">
@@ -48,7 +55,7 @@
           </header>
           <div class="track-policy-header">
             <vc-track-generation-policy [role]="group.role" [policy]="policyFor(group.role)" [expanded]="!isGroupCollapsed(group.role)" [disabled]="editing()" (policyChanged)="updateRolePolicy(group.role, $event)"
-              [drumRerollMode]="preferences.drumRerollMode()"
+              [drumRerollMode]="projects.behaviorSettings().drumRerollMode"
               (reseedRequested)="reseedRole(group.role)" [instrumentPolicy]="instrumentPolicyFor(group.role)" (instrumentPolicyChanged)="updateInstrumentPolicy(group.role, $event)" />
             @if (rerollMessageFor(group.role)) { <span role="status">{{ rerollMessageFor(group.role) }}</span> }
           </div>
@@ -130,7 +137,7 @@
                 <div class="track-mix-controls" (click)="$event.stopPropagation()">
                   <vc-compact-knob [mini]="true" [showValueBelow]="true" [label]="'Pan ' + track.name" [defaultValue]="0"
                     [value]="track.mix.panPercent" [minimum]="-100" [maximum]="100" valueFormat="pan"
-                    [valueToggle]="track.role === 'drums' && preferences.drumRerollMode() === 'kit' ? {
+                    [valueToggle]="track.role === 'drums' && projects.behaviorSettings().drumRerollMode === 'kit' ? {
                       pressed: drumPanIsAutomatic(track), label: 'Auto pan ' + track.name, disabled: editing(),
                       tooltip: 'Toggle automatic pan on Kit rerolls. Editing the pan holds it in place.'
                     } : null"
@@ -186,7 +193,7 @@
         [phraseLength]="editPhraseLength()" (applied)="closeEditor()" (cancelled)="closeEditor()" />
     }
     }
-      <vc-arrangement-overview [project]="projects.projectWithoutVolumeChanges()"
+      <vc-arrangement-overview id="workspace-arrangement" [project]="projects.projectWithoutVolumeChanges()"
         [sectionHarmony]="sectionHarmony()"
         [loopRange]="loopRange()"
         [settingsTarget]="settingsTarget()"
@@ -289,7 +296,7 @@
 
       }
 
-      <section class="score-panel" aria-label="Song score" [class.midi-drag-over]="editor()?.midiDragOver()"
+      <section id="workspace-score" class="score-panel" aria-label="Song score" [class.midi-drag-over]="editor()?.midiDragOver()"
         (dragenter)="editor()?.midiDragEnter($event)" (dragover)="editor()?.midiDragEnter($event)"
         (dragleave)="editor()?.midiDragLeave($event)" (drop)="editor()?.dropMidi($event)">
         <div class="score-scroll">

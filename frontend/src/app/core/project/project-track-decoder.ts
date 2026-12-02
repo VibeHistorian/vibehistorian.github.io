@@ -9,16 +9,17 @@ import { decodeMelody, decodeBass, decodeChords, decodeArpeggio, decodeDrums } f
 import { decodePhraseGlideEdits } from './project-glide-decoder';
 import { validTrackVoicing } from '../music/track-voicing';
 import { decodeTrackInstrumentTone } from '../audio/instrument-tone';
+import { MAX_LOCAL_PHRASE_END_BEAT, MAX_PHRASE_NOTES, MAX_PROJECT_TRACKS, MAX_TRACK_NAME_LENGTH } from './project-limits';
 
 export function decodeTracks(value: unknown): CompositionTrack[] | undefined {
-  if (!Array.isArray(value) || value.length > 64) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_PROJECT_TRACKS) return undefined;
   const tracks: CompositionTrack[] = [];
   const ids = new Set<string>();
   for (const raw of value) {
     if (!raw || typeof raw !== 'object') return undefined;
     const track = raw as Partial<CompositionTrack> & { generatorSettings?: unknown; mix?: unknown; editedPhrase?: unknown };
     if (typeof track.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(track.id) || ids.has(track.id)
-        || typeof track.name !== 'string' || !track.name.trim() || track.name.length > 48
+        || typeof track.name !== 'string' || !track.name.trim() || track.name.length > MAX_TRACK_NAME_LENGTH
         || !Number.isInteger(track.midiChannel) || (track.midiChannel ?? 0) < 1 || (track.midiChannel ?? 17) > 16) return undefined;
     const mix = decodeTrackMix(track.mix);
     if (track.orderOffset !== undefined && (!Number.isInteger(track.orderOffset)
@@ -31,8 +32,7 @@ export function decodeTracks(value: unknown): CompositionTrack[] | undefined {
     const phraseGlides = track.phraseGlides === undefined ? undefined : decodePhraseGlideEdits(track.phraseGlides);
     if (track.phraseGlides !== undefined && !phraseGlides || !validTrackVoicing(track)) return undefined;
     if (track.instrumentPool !== undefined && (typeof track.instrumentPool !== 'string' || track.role === 'drums' || track.instrumentPool.startsWith('DRUM')
-      || !Object.hasOwn(INSTRUMENT_POOLS, track.instrumentPool)
-      || !INSTRUMENT_POOLS[track.instrumentPool]?.includes(mix.program))) return undefined;
+      || !Object.hasOwn(INSTRUMENT_POOLS, track.instrumentPool))) return undefined;
     let decoded: CompositionTrack | undefined;
     switch (track.role) {
       case 'melody': {
@@ -62,6 +62,11 @@ export function decodeTracks(value: unknown): CompositionTrack[] | undefined {
       }
     }
     if (!decoded) return undefined;
+    const slotPitch = (track as { drumSlotPitch?: number }).drumSlotPitch;
+    if (slotPitch !== undefined) {
+      if (decoded.role !== 'drums' || !Number.isInteger(slotPitch) || slotPitch < 0 || slotPitch > 127) return undefined;
+      decoded = { ...decoded, drumSlotPitch: slotPitch };
+    }
     if (track.instrumentTone !== undefined) {
       const instrumentTone = decodeTrackInstrumentTone(track.instrumentTone);
       if (instrumentTone === undefined || track.role === 'drums') return undefined;
@@ -85,7 +90,10 @@ export function decodeTracks(value: unknown): CompositionTrack[] | undefined {
     if (track.orderOffset !== undefined) decoded = { ...decoded, orderOffset: track.orderOffset };
     if (track.rerollLocked !== undefined) decoded = { ...decoded, rerollLocked: track.rerollLocked };
     if (track.instrumentLocked !== undefined) decoded = { ...decoded, instrumentLocked: track.instrumentLocked };
-    if (track.instrumentPool !== undefined) decoded = { ...decoded, instrumentPool: track.instrumentPool };
+    if (track.instrumentPool !== undefined) {
+      const instrumentPool = INSTRUMENT_POOLS[track.instrumentPool].includes(mix.program) ? track.instrumentPool : 'ALL';
+      decoded = { ...decoded, instrumentPool };
+    }
     ids.add(decoded.id);
     tracks.push(decoded);
   }
@@ -125,7 +133,7 @@ export function decodeEditedPhrases(value: unknown): Partial<Record<ArrangedPart
 }
 
 export function isPhraseRangeEdits(value: unknown): value is readonly PhraseRangeEdit[] {
-  if (!Array.isArray(value) || value.length > 2048) return false;
+  if (!Array.isArray(value) || value.length > MAX_PHRASE_NOTES) return false;
   let count = 0;
   return value.every(raw => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
@@ -133,16 +141,17 @@ export function isPhraseRangeEdits(value: unknown): value is readonly PhraseRang
     if (!Number.isFinite(edit.startBeat) || !Number.isFinite(edit.endBeat)
       || edit.startBeat < 0 || edit.endBeat <= edit.startBeat || edit.endBeat > 2048
       || edit.pickupBeats !== undefined && (edit.startBeat !== 0 || !Number.isFinite(edit.pickupBeats) || edit.pickupBeats <= 0 || edit.pickupBeats > 64)
-      || edit.tailBeats !== undefined && (!Number.isFinite(edit.tailBeats) || edit.tailBeats <= 0 || edit.tailBeats > 64)
-      || !isPhrase(edit.notes, 2112, -(edit.pickupBeats ?? 0))) return false;
+      || edit.tailBeats !== undefined && (!Number.isFinite(edit.tailBeats) || edit.tailBeats <= 0
+        || edit.endBeat + edit.tailBeats > MAX_LOCAL_PHRASE_END_BEAT)
+      || !isPhrase(edit.notes, MAX_LOCAL_PHRASE_END_BEAT, -(edit.pickupBeats ?? 0))) return false;
     count += edit.notes.length;
-    return count <= 2048 && edit.notes.every(note => note.startBeat < edit.endBeat + (edit.tailBeats ?? 0)
+    return count <= MAX_PHRASE_NOTES && edit.notes.every(note => note.startBeat < edit.endBeat + (edit.tailBeats ?? 0)
       && (note.startBeat >= edit.startBeat || edit.pickupBeats !== undefined && note.startBeat < 0));
   });
 }
 
 export function isPhrase(value: unknown, maximumBeat = 132, minimumBeat = -4): value is readonly PhraseNote[] {
-  if (!Array.isArray(value) || value.length > 2048) {
+  if (!Array.isArray(value) || value.length > MAX_PHRASE_NOTES) {
     return false;
   }
   const ids = new Set<string>();

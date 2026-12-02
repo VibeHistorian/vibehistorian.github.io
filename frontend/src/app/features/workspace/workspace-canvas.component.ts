@@ -29,6 +29,7 @@ import { MAX_VOLUME_PERCENT, mixEnabled, validVolumePercent } from '../../core/a
 import { INSTRUMENT_TONE_CONTROLS, type InstrumentToneKey } from '../../core/audio/instrument-tone';
 import { InstrumentSettingsService } from '../../core/audio/instrument-settings.service';
 import { synthInstrumentEnvelopes } from '../../core/audio/tiny-synth-engine';
+import { customSynthKind, loadCustomSynthPatches } from '../../core/audio/built-in-soundbanks';
 import { samePhraseInputs } from '../../core/music/phrase-inputs';
 import { partEditorContext } from '../part-settings/part-editor-context';
 import { ChangeDetectionStrategy, Component, computed, effect, inject, resource, signal, untracked, viewChild } from '@angular/core';
@@ -203,7 +204,8 @@ export class WorkspaceCanvasComponent {
     return Object.fromEntries(project.tracks.filter(track => track.role === 'drums').map(track => {
       const retained = projectDrumPitches(project, [track.id]);
       return [track.id, this.drumInstruments.map(instrument => {
-        const slot = drumSelectionSlot(instrument.midi, track.generatorSettings.pitch, retained, slots);
+        const slot = track.drumSlotPitch === undefined
+          ? drumSelectionSlot(instrument.midi, track.generatorSettings.pitch, retained, slots) : slots[track.drumSlotPitch];
         const inPool = !this.preferences.limitInstrumentsToPool() || pool.includes(instrument.midi) || instrument.midi === track.generatorSettings.pitch;
         return { value: instrument.midi, label: this.midi.drumLabel(instrument.midi, slot === undefined ? slots : { [instrument.midi]: slot })
           + (slot === undefined ? ` · ${MAX_DRUM_SOUNDS} sounds in use` : !inPool ? ' · outside pool' : ''), disabled: slot === undefined || !inPool };
@@ -264,22 +266,24 @@ export class WorkspaceCanvasComponent {
   });
   readonly midi = inject(MidiOutputService);
   private readonly instrumentSettings = inject(InstrumentSettingsService);
-  private readonly chiptunePatches = resource({
-    params: () => this.instrumentSettings.kind() === 'chiptune' ? 'chiptune' : undefined,
-    loader: async () => (await import('../../core/audio/chiptune-patches')).CHIPTUNE_PATCHES,
+  private readonly customSynthPatches = resource({
+    params: () => customSynthKind(this.instrumentSettings.kind()),
+    loader: ({ params }) => loadCustomSynthPatches(params),
   });
   readonly toneProfiles = computed(() => {
     const profiles = new Map<number, ReturnType<typeof instrumentToneProfile>>();
     if (this.midi.selectedOutput()) return profiles;
     const kind = this.instrumentSettings.kind(), bank = this.instrumentSettings.selectedBank();
+    const custom = customSynthKind(kind);
     const name = this.project().soundbankName ?? 'synth';
     // An unavailable saved bank uses TinySynth temporarily. Its overrides belong to the saved bank.
-    if (kind === 'synth' && name !== 'synth' || kind === 'chiptune' && !this.chiptunePatches.hasValue()) return profiles;
+    if (kind === 'synth' && name !== 'synth' || custom && !this.customSynthPatches.hasValue()) return profiles;
+    const patches = custom ? this.customSynthPatches.value() : undefined;
     for (const { role, mix: { program } } of this.project().tracks) {
       if (role === 'drums' || profiles.has(program)) continue;
       const envelopes = bank ? (bank.presets.find(preset => preset.bank === 0 && preset.program === program)?.regions ?? []).map(region => ({
         attack: region.ampAttack ?? 0, decay: region.ampDecay, sustain: region.ampSustain, release: region.ampRelease ?? 0,
-      })) : synthInstrumentEnvelopes(program, kind === 'chiptune' ? this.chiptunePatches.value() : undefined);
+      })) : synthInstrumentEnvelopes(program, patches);
       if (envelopes.length) profiles.set(program, instrumentToneProfile(`${kind}:${program}`, name, envelopes));
     }
     return profiles;
@@ -505,7 +509,7 @@ export class WorkspaceCanvasComponent {
     this.collapsedGroups.set(new Set(ARRANGED_PARTS.filter(role => role !== selected)));
   });
   readonly scoreSectionFocus = computed<ScoreTimeFocus>(() => {
-    if (this.editing()) return this.scoreEditBounds();
+    if (this.editing()) return this.scoreDraftBounds();
     this.projects.projectActivation();
     this.workspaceUi.sectionFocusRevision();
     this.selectedSectionIds();
@@ -523,6 +527,12 @@ export class WorkspaceCanvasComponent {
       : { startBeat: -4, endBeat: this.editPhraseLength() + 4 });
     return { startBeat: this.editStartBeat() + bounds.startBeat, endBeat: this.editStartBeat() + bounds.endBeat };
   });
+  readonly scoreDraftBounds = computed(() => {
+    const bounds = this.editor()?.draftBounds();
+    if (!bounds) return this.scoreEditBounds();
+    const origin = this.editStartBeat();
+    return { startBeat: origin + bounds.startBeat, endBeat: origin + bounds.endBeat };
+  });
   private readonly glidePreview = computed<GlideReplacement | null>(() => {
     const editor = this.editing() ? this.editor() : undefined;
     if (!editor?.draftReady()) return null;
@@ -538,6 +548,7 @@ export class WorkspaceCanvasComponent {
     const editor = this.editing() ? this.editor() : undefined;
     return editor?.draftReady() ? {
       ...this.scoreEditBounds(),
+      noteRange: { ...this.scoreDraftBounds(), sectionId: this.editSectionId() ?? undefined },
       trackIds: editor.editedTrackIds(),
       notes: editor.notes().map(note => ({ ...note, startBeat: note.startBeat + this.editStartBeat() })),
       glides: this.glidePreview()?.glides ?? [],
@@ -551,7 +562,7 @@ export class WorkspaceCanvasComponent {
   readonly scoreTimelineBounds = computed(() => {
     const bounds = this.timeline().soundingBounds;
     if (!this.editing()) return bounds;
-    const edit = this.scoreEditBounds();
+    const edit = this.scoreDraftBounds();
     return { startBeat: Math.min(bounds.startBeat, edit.startBeat), endBeat: Math.max(bounds.endBeat, edit.endBeat) };
   });
   readonly scoreTimelineBeats = computed(() => this.scoreTimelineBounds().endBeat - this.scoreTimelineBounds().startBeat);
@@ -690,7 +701,8 @@ export class WorkspaceCanvasComponent {
   });
   readonly scoreTracks = computed(() => this.arrangedTracks().filter(track => this.editing()
     ? this.selectedPart() === 'drums' ? track.role === 'drums' : track.id === this.selectedTrackId() : this.scoreVisibleTrackIds().has(track.id))
-    .map(track => ({ ...track, trackOrder: this.tracksFor(track.role).findIndex(candidate => candidate.id === track.id) + 1, drumPitch: track.role === 'drums' ? track.generatorSettings.pitch : undefined })));
+    .map(track => ({ ...track, trackOrder: this.tracksFor(track.role).findIndex(candidate => candidate.id === track.id) + 1,
+      drumPitch: track.role === 'drums' ? track.drumSlotPitch ?? track.generatorSettings.pitch : undefined })));
   readonly canvasNotes = computed<ScoreNote[]>(() => {
     const editor = this.editor();
     if (!this.editing() || !editor) return this.scoreNotes().filter(note => this.editing()
@@ -711,7 +723,7 @@ export class WorkspaceCanvasComponent {
     const editor = this.editor();
     if (!this.editing() || !editor || !this.preferences.scoreGhostNotes()) return [];
     const editedIds = new Set(editor.editedTracks().map(track => track.id));
-    const { startBeat: start, endBeat: end } = this.scoreEditBounds();
+    const { startBeat: start, endBeat: end } = this.scoreDraftBounds();
     return this.scoreNotes().filter(note => !editedIds.has(note.part)
       && note.startBeat < end && note.startBeat + note.durationBeats > start);
   });

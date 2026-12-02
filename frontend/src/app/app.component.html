@@ -2,6 +2,14 @@
   <vc-workspace-canvas />
 
   <vc-transport-dock>
+    <div transportNavigation class="workspace-jumps" role="group" aria-label="Scroll to workspace panel">
+      @if (workspaceOverflows()) {
+        @for (jump of workspaceJumps; track jump.target) {
+          <button type="button" class="vc-button" [attr.aria-label]="jump.label" [attr.aria-controls]="jump.target"
+            [vcTooltip]="jump.label" (click)="scrollToWorkspacePanel(jump.target)">{{ jump.letter }}</button>
+        }
+      }
+    </div>
       <div transportDevices class="project-tool-group project-device-tools" role="group" aria-label="MIDI and settings">
       <button type="button" class="midi-port-button" [class.midi-connected]="midi.selectedOutput() !== null"
         [cdkMenuTriggerFor]="midiMenu" [cdkMenuPosition]="exportMenuPositions"
@@ -43,6 +51,7 @@
       <ng-template #exportMenu>
         <div cdkMenu class="export-menu" aria-label="Export">
           <button type="button" cdkMenuItem (cdkMenuItemTriggered)="exportMidi()">Export MIDI</button>
+          <button type="button" cdkMenuItem (cdkMenuItemTriggered)="exportMidi('spare-channels')">Export MIDI with Spare Channels</button>
           <button type="button" cdkMenuItem (cdkMenuItemTriggered)="exportProject()">Export Project</button>
           <button type="button" cdkMenuItem class="audio-menu-trigger" [cdkMenuItemDisabled]="audioExport.busy()" [disabled]="audioExport.busy()"
             [cdkMenuTriggerFor]="audioMenu" [cdkMenuTriggerData]="{ regionOnly: false }">Export Audio</button>
@@ -62,15 +71,24 @@
             vcTooltip="Download one Opus file per audible track in a ZIP archive">Individual Stems</button>
         </div>
       </ng-template>
-      <button type="button" (click)="projectFile.click()" vcTooltip="Open project">Open...</button>
-      <input #projectFile type="file" accept="application/json,application/xml,text/xml,.json,.xml,.xml-config" hidden (change)="importProject($event)" />
+      <button type="button" (click)="projectFile.click()" [disabled]="openingProject()" vcTooltip="Open project or MIDI">Open...</button>
+      <input #projectFile type="file" accept=".json,.xml,.mid,.midi" hidden (change)="importProject($event)" />
     </div>
-    @if (audioExport.status() || projectMessage() || hosted.message()) {
-      <div transportNotice class="project-message" role="status"
-        [class.export-finishing]="audioExport.busy() && audioExport.progress() === 100">
-        <span>{{ audioExport.status() || projectMessage() || hosted.message() }}</span>
-        @if (!audioExport.busy()) {
-          <button type="button" (click)="projectMessage.set(''); hosted.message.set('')" aria-label="Dismiss project notification" vcTooltip="Dismiss">×</button>
+    @if (multipleTabsWarning() || audioExport.status() || projectMessage() || hosted.message()) {
+      <div transportNotice class="project-notices">
+        @if (multipleTabsWarning()) {
+          <div class="project-message" role="alert">
+            <span>VibeComposer was opened in multiple browser tabs. Edits may be lost.</span>
+            <button type="button" (click)="multipleTabsWarning.set(false)" aria-label="Dismiss multiple-tab warning" vcTooltip="Dismiss">×</button>
+          </div>
+        }
+        @if (audioExport.status() || projectMessage() || hosted.message()) {
+          <div class="project-message" role="status" [class.export-finishing]="audioExport.busy() && audioExport.progress() === 100">
+            <span>{{ audioExport.status() || projectMessage() || hosted.message() }}</span>
+            @if (!audioExport.busy()) {
+              <button type="button" (click)="projectMessage.set(''); hosted.message.set('')" aria-label="Dismiss project notification" vcTooltip="Dismiss">×</button>
+            }
+          </div>
         }
       </div>
     }

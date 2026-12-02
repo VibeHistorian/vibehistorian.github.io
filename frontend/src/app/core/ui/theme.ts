@@ -21,10 +21,10 @@ export function appHeadingColor(surface: string): string {
 }
 
 export const DEFAULT_THEME_COLORS: ThemeColors = {
-  background: '#080e16', surface: '#0b1e30',
-  appHeading: appHeadingColor('#0b1e30'),
-  inspector: '#0b1e30', transportDock: '#0b1e30', roleGroups: '#112d45',
-  text: '#f2f7ff', border: '#3b607d', accent: '#32d7f4',
+  background: '#161919', surface: '#222a2f',
+  appHeading: '#203d4b',
+  inspector: '#2c3033', transportDock: '#25292c', roleGroups: '#313535',
+  text: '#ffffff', border: '#6983a4', accent: '#3ee3fa',
 };
 
 export const DEFAULT_UI_COLORS = {
@@ -46,6 +46,12 @@ export const DEFAULT_UI_COLORS = {
 } as const;
 export type UiColors = Readonly<Record<keyof typeof DEFAULT_UI_COLORS, string>>;
 
+export function colorLuminance(color: string): number {
+  const [red, green, blue] = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16) / 255)
+    .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+  return red * .2126 + green * .7152 + blue * .0722;
+}
+
 /** Derive concrete colors so CSS, Canvas and Pixi share the same palette. */
 export function themeColorTokens(colors: ThemeColors, scoreRowBrightness = 0, scoreGridBrightness = 0,
   uiColors: UiColors = DEFAULT_UI_COLORS): Readonly<Record<string, string>> {
@@ -57,14 +63,9 @@ export function themeColorTokens(colors: ThemeColors, scoreRowBrightness = 0, sc
   const raised = (amount: number) => mix(surface, border, amount);
   const tinted = (amount: number) => mix(surface, accent, amount);
   const muted = (amount: number) => mix(text, surface, amount);
-  const luminance = (color: string): number => {
-    const channels = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16) / 255)
-      .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
-    return channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
-  };
-  const loopBackgrounds = [background, surface, raised(.18)].map(luminance);
+  const loopBackgrounds = [background, surface, raised(.18)].map(colorLuminance);
   const loopContrast = (color: string): number => {
-    const light = luminance(color);
+    const light = colorLuminance(color);
     return Math.min(...loopBackgrounds.map(other => (Math.max(light, other) + .05) / (Math.min(light, other) + .05)));
   };
   const inverseBackground = '#' + [1, 3, 5].map(offset =>
@@ -116,10 +117,11 @@ export function themeColorTokens(colors: ThemeColors, scoreRowBrightness = 0, sc
     if (name.startsWith('--parameter-')) tokens[name] = mix(color, text, .3);
   }
   for (const [name, color] of Object.entries(tokens)) {
-    const brightness = name.startsWith('--score-') ? scoreRowBrightness : name.startsWith('--grid-') ? scoreGridBrightness : 0;
-    if (brightness === 0) continue;
+    const scale = name.startsWith('--grid-') ? 0.5 * (1 + scoreGridBrightness / 100)
+      : name.startsWith('--score-') ? 1 + scoreRowBrightness / 100 : 1;
+    if (scale === 1) continue;
     tokens[name] = '#' + [1, 3, 5].map(offset => Math.max(0, Math.min(255,
-      Math.round(parseInt(color.slice(offset, offset + 2), 16) * (1 + brightness / 100))))
+      Math.round(parseInt(color.slice(offset, offset + 2), 16) * scale)))
       .toString(16).padStart(2, '0')).join('') + color.slice(7);
   }
   return tokens;

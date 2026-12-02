@@ -1,43 +1,43 @@
 import { DEFAULT_MIDI_PPQ, validMidiPpq } from '../music/midi-resolution';
-import { decodeVariationRerolls, type VariationRerollPreferences } from './variation-reroll-preferences';
-import type { VariationKind } from '../music/arrangement-variation.model';
 import { fixedMouseButton, defaultShortcuts, shortcutFromEvent, sameShortcut, type Shortcut, type ShortcutId } from './shortcuts';
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { EXPORT_NAME_FIELDS, type ExportNameField } from '../project/export-filename';
 import { type ArrangedPart, ARRANGED_PARTS } from '../music/part-role';
 import { decodeAppearance, adjustedPalette, COLOR_ADJUSTMENTS, COLOR_ADJUSTMENT_SCOPE_OPTIONS, defaultAppearance, FONT_CHOICES, isRoleColor, roleColorTokens, PANEL_LAYOUT_OPTIONS, type PanelLayout, WINDOW_WIDTH_OPTIONS, type WindowWidthLimit, type ColorAdjustment, type FontArea } from './appearance';
 import { PART_CONTROLS } from '../music/part-settings';
-import type { DrumMappingPreference } from '../music/drum-instruments';
-import { THEME_COLORS, themeColorTokens, type ThemeColor } from './theme';
+import { colorLuminance, THEME_COLORS, themeColorTokens, type ThemeColor } from './theme';
 import { randomAppearance, type AppearanceMode } from './random-appearance';
 import { SCORE_NOTE_SHAPES, type ScoreNoteShape, combinedControlKeys, decodeUiPreferences, defaultQuickSettings, defaultUiPreferences, type QuickSettings, type UiPreferences } from './ui-preferences';
 
 import { SettingsStorage, UI_PREFERENCES_KEY } from './settings-storage';
-import { SECTION_TYPES, type SectionType } from '../project/arrangement.model';
-import { DEFAULT_SECTION_TYPE_CHANCES, validSectionChance } from '../project/section-type-chances';
+import { decodeProjectBehavior, decodeProjectSoundSettings, projectBehaviorOverrides, type ProjectBehaviorSettings, type ProjectSoundSettings } from '../project/project-settings';
 
 @Injectable({ providedIn: 'root' })
 export class UiPreferencesService {
   private readonly storage = inject(SettingsStorage);
   private readonly state = signal(decodeUiPreferences(this.storage.read(UI_PREFERENCES_KEY)) ?? defaultUiPreferences());
   private latestWrite?: Promise<void>;
+  private faviconAccent?: string;
   private readonly draft = signal<QuickSettings | null>(null);
   readonly preferences = this.state.asReadonly();
-  readonly drumRerollMode = computed(() => this.state().drumRerollMode);
-  setDrumRerollMode(value: string): void {
-    if (value === 'kit' || value === 'legacy') this.commit({ ...this.state(), drumRerollMode: value });
+  readonly newProjectSettings = computed<ProjectSoundSettings & { behaviorSettings?: Partial<ProjectBehaviorSettings> }>(() => {
+    const preferences = this.state();
+    const behaviorSettings = projectBehaviorOverrides(preferences);
+    return behaviorSettings ? { ...preferences.projectDefaults, behaviorSettings } : preferences.projectDefaults;
+  });
+
+  updateProjectBehaviorDefaults(patch: Partial<ProjectBehaviorSettings>): void {
+    const state = this.state();
+    const behavior = decodeProjectBehavior({ ...state, ...patch }, true);
+    if (behavior) this.commit({ ...state, ...behavior });
   }
-  readonly sectionTypeChances = computed(() => this.state().sectionTypeChances);
-  setSectionTypeChance(type: SectionType, role: ArrangedPart, chance: number): void {
-    if (!SECTION_TYPES.includes(type) || !ARRANGED_PARTS.includes(role) || !validSectionChance(chance)) return;
-    const sectionTypeChances = this.sectionTypeChances();
-    this.commit({ ...this.state(), sectionTypeChances: {
-      ...sectionTypeChances, [type]: { ...sectionTypeChances[type], [role]: chance },
-    } });
+
+  updateProjectSoundDefaults(patch: ProjectSoundSettings): void {
+    const state = this.state();
+    const projectDefaults = decodeProjectSoundSettings({ ...state.projectDefaults, ...patch });
+    if (projectDefaults) this.commit({ ...state, projectDefaults });
   }
-  resetSectionTypeChances(): void {
-    this.commit({ ...this.state(), sectionTypeChances: DEFAULT_SECTION_TYPE_CHANCES });
-  }
+
   setRecordingOption(key: 'recordingDiscardOnLoop' | 'recordingLockGrid' | 'recordingOtherTracks' | 'recordingCountIn' | 'recordingTick' | 'keyboardNoteInput' | 'keyboardMatchScale', value: boolean): void { this.commit({ ...this.state(), [key]: value }); }
   setRecordingMode(value: string): void { if (value === 'count-in' || value === 'armed') this.commit({ ...this.state(), recordingMode: value }); }
   readonly midiPpq = computed(() => this.state().midiPpq ?? DEFAULT_MIDI_PPQ);
@@ -94,42 +94,7 @@ export class UiPreferencesService {
   setReplacePresetTracks(enabled: boolean): void {
     if (typeof enabled === 'boolean') this.commit({ ...this.state(), replacePresetTracks: enabled });
   }
-  readonly generateArrangementVariations = computed(() => this.state().generateArrangementVariations);
-  readonly rerollPresenceWithVariations = computed(() => this.state().rerollPresenceWithVariations);
-  setArrangementBehavior(key: 'generateArrangementVariations' | 'rerollPresenceWithVariations', enabled: boolean): void {
-    if (!['generateArrangementVariations', 'rerollPresenceWithVariations'].includes(key) || typeof enabled !== 'boolean') return;
-    this.commit({ ...this.state(), [key]: enabled });
-  }
-  readonly variationRerolls = computed(() => this.state().variationRerolls);
-  setVariationRerollEnabled(kind: VariationKind, enabled: boolean): void {
-    if (typeof enabled !== 'boolean') return;
-    const current = this.variationRerolls();
-    const allowedKinds = enabled ? [...new Set([...current.allowedKinds, kind])] : current.allowedKinds.filter(k => k !== kind);
-    this.setVariationRerolls({ ...current, allowedKinds });
-  }
-  setVariationSpeedDelta(melodySpeedDelta: number): void { this.setVariationRerolls({ ...this.variationRerolls(), melodySpeedDelta }); }
-  setVariationStrength(kind: VariationKind, value: number, falling = false): void {
-    if (kind === 'melody-speed') { this.setVariationSpeedDelta(value); return; }
-    const current = this.variationRerolls();
-    this.setVariationRerolls(kind === 'accompaniment-velocity-ramp' && falling
-      ? { ...current, velocityFallDelta: value }
-      : { ...current, strengths: { ...current.strengths, [kind]: value } });
-  }
-  private setVariationRerolls(value: VariationRerollPreferences): void {
-    const variationRerolls = decodeVariationRerolls(value);
-    if (variationRerolls) this.commit({ ...this.state(), variationRerolls });
-  }
-  readonly harmonyFollowsMode = computed(() => this.state().harmonyFollowsMode);
-  setHarmonyFollowsMode(value: string): void {
-    if (value !== 'off' && value !== 'global' && value !== 'all') return;
-    this.commit({ ...this.state(), harmonyFollowsMode: value });
-  }
-  readonly manualPhrasesFollowMode = computed(() => this.state().manualPhrasesFollowMode);
-  toggleManualPhrasesFollowMode(): void {
-    this.commit({ ...this.state(), manualPhrasesFollowMode: !this.manualPhrasesFollowMode() });
-  }
   readonly limitInstrumentsToPool = computed(() => this.state().limitInstrumentsToPool);
-  readonly drumMapping = computed(() => this.state().drumMapping);
   readonly discardPhraseNotesOnMidiDrop = computed(() => this.state().discardPhraseNotesOnMidiDrop);
   toggleDiscardPhraseNotesOnMidiDrop(): void {
     this.commit({ ...this.state(), discardPhraseNotesOnMidiDrop: !this.discardPhraseNotesOnMidiDrop() });
@@ -139,10 +104,6 @@ export class UiPreferencesService {
     const current = this.exportNameFields();
     const exportNameFields = EXPORT_NAME_FIELDS.filter(choice => choice.id === field ? !current.includes(field) : current.includes(choice.id)).map(choice => choice.id);
     this.commit({ ...this.state(), exportNameFields });
-  }
-  setDrumMapping(drumMapping: DrumMappingPreference): void {
-    if (!['auto', 'general-midi', 'chromatic'].includes(drumMapping)) return;
-    this.commit({ ...this.state(), drumMapping });
   }
   readonly appearance = computed(() => this.state().appearance);
   readonly editingQuickSettings = computed(() => this.draft() !== null);
@@ -227,7 +188,8 @@ export class UiPreferencesService {
   }
 
   private applyAppearance(preferences: UiPreferences): void {
-    const style = globalThis.document?.documentElement?.style;
+    const document = globalThis.document;
+    const style = document?.documentElement?.style;
     if (!style) return;
     const compact = preferences.appearance.panelLayout === 'compact';
     for (const [name, value] of Object.entries({
@@ -251,6 +213,37 @@ export class UiPreferencesService {
     for (const role of ARRANGED_PARTS) {
       for (const [name, value] of Object.entries(roleColorTokens(role, roleColors[role], themeColors))) style.setProperty(name, value);
     }
+    this.updateFavicon(document, themeColors.accent);
+  }
+
+  private updateFavicon(document: Document, accent: string): void {
+    if (this.faviconAccent === accent || !document.head) return;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 32;
+    const context = canvas.getContext('2d');
+    if (!context) return;
+
+    context.fillStyle = accent;
+    context.roundRect(0, 0, 32, 32, 8);
+    context.fill();
+
+    context.strokeStyle = colorLuminance(accent) > .179 ? '#000000' : '#ffffff';
+    context.lineWidth = 3;
+    context.lineJoin = 'round';
+    context.lineCap = 'round';
+    context.beginPath();
+    context.moveTo(10, 9);
+    context.lineTo(16, 23);
+    context.lineTo(22, 9);
+    context.stroke();
+
+    const existing = document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    const icon = existing ?? document.createElement('link');
+    icon.rel = 'icon';
+    icon.type = 'image/png';
+    icon.href = canvas.toDataURL('image/png');
+    if (!existing) document.head.append(icon);
+    this.faviconAccent = accent;
   }
 
   beginQuickSettings(): void { this.draft.set({ ...this.state().quickSettings }); }
@@ -287,10 +280,6 @@ export class UiPreferencesService {
   }
   toggleRestartPlaybackOnCompose(): void { this.commit({ ...this.state(), restartPlaybackOnCompose: !this.restartPlaybackOnCompose() }); }
   toggleLimitInstrumentsToPool(): void { this.commit({ ...this.state(), limitInstrumentsToPool: !this.limitInstrumentsToPool() }); }
-  setComposeBpmBound(key: 'composeBpmMin' | 'composeBpmMax', value: number): void {
-    const candidate = decodeUiPreferences({ ...this.state(), [key]: value });
-    if (candidate) this.commit(candidate);
-  }
   toggleSettingsExplainers(): void {
     this.commit({ ...this.state(), settingsExplainersAsTooltips: !this.state().settingsExplainersAsTooltips });
   }
@@ -315,7 +304,7 @@ export class UiPreferencesService {
       const preferences = decodeUiPreferences(data);
       if (!preferences) return false;
       this.commit(data.sectionTypeChances === undefined
-        ? { ...preferences, sectionTypeChances: this.sectionTypeChances() } : preferences);
+        ? { ...preferences, sectionTypeChances: this.state().sectionTypeChances } : preferences);
       this.draft.set(null);
       return true;
     } catch { return false; }

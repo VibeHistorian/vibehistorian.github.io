@@ -7,7 +7,8 @@ import { CdkMenuModule } from '@angular/cdk/menu';
 import { AudioExportService, type AudioExportMode } from './core/audio/audio-export.service';
 import { AudioPlaybackService } from './core/audio/audio-playback.service';
 import { MidiOutputService } from './core/audio/midi-output.service';
-import { generateCompositionMidi } from './core/music/midi-export';
+import { exportCompositionMidi } from './core/music/midi-export';
+import type { MidiExportRouting } from './core/music/midi-export-routing';
 import { downloadProjectFile } from './core/project/download-file';
 import { exportFilename } from './core/project/export-filename';
 import { UiPreferencesService } from './core/ui/ui-preferences.service';
@@ -32,19 +33,39 @@ import { isEditingText, usesArrowKeys, usesSpaceKey } from './shared/keyboard-sh
 export class AppComponent {
   constructor() {
     const destroyRef = inject(DestroyRef);
-    destroyRef.onDestroy(installPointerActionFocus(inject(DOCUMENT)));
+    destroyRef.onDestroy(installPointerActionFocus(this.document));
+    destroyRef.onDestroy(() => this.fileOpen?.abort());
     const host = inject<ElementRef<HTMLElement>>(ElementRef);
     afterNextRender(() => {
+      this.watchForOtherTabs(destroyRef);
       const frame = host.nativeElement.querySelector<HTMLElement>('.app-frame')!;
       const dock = frame.querySelector<HTMLElement>('.transport-dock')!;
-      const updateHeight = () => frame.style.setProperty('--transport-height', `${dock.getBoundingClientRect().height}px`);
-      const observer = new ResizeObserver(updateHeight);
+      const updateLayout = () => {
+        frame.style.setProperty('--transport-height', `${dock.getBoundingClientRect().height}px`);
+        const page = this.document.documentElement;
+        this.workspaceOverflows.set(page.scrollHeight > page.clientHeight);
+      };
+      const observer = new ResizeObserver(updateLayout);
       observer.observe(dock);
-      updateHeight();
-      destroyRef.onDestroy(() => observer.disconnect());
+      observer.observe(frame);
+      window.addEventListener('resize', updateLayout);
+      updateLayout();
+      destroyRef.onDestroy(() => {
+        window.removeEventListener('resize', updateLayout);
+        observer.disconnect();
+      });
     });
   }
+  protected readonly workspaceOverflows = signal(false);
+  protected readonly workspaceJumps = [
+    { letter: 'T', target: 'first-track-role', label: 'Scroll to first track role' },
+    { letter: 'A', target: 'workspace-arrangement', label: 'Scroll to arrangement' },
+    { letter: 'S', target: 'workspace-score', label: 'Scroll to score' },
+    { letter: 'I', target: 'part-inspector', label: 'Scroll to inspector' },
+  ];
   readonly projectMessage = signal('');
+  readonly multipleTabsWarning = signal(false);
+  readonly openingProject = signal(false);
   readonly hosted = inject(HostedContentService);
   readonly audioExport = inject(AudioExportService);
   readonly playback = inject(AudioPlaybackService);
@@ -57,8 +78,36 @@ export class AppComponent {
   readonly projects = inject(ProjectService);
   readonly workspaceUi = inject(WorkspaceUiService);
   readonly project = this.projects.project;
+  private readonly document = inject(DOCUMENT);
   private readonly dialogs = inject(Dialog);
   private readonly workspace = viewChild(WorkspaceCanvasComponent);
+  private fileOpen?: AbortController;
+
+  protected scrollToWorkspacePanel(target: string): void {
+    this.document.getElementById(target)?.scrollIntoView({ block: 'start', inline: 'nearest' });
+  }
+
+  private watchForOtherTabs(destroyRef: DestroyRef): void {
+    if (typeof BroadcastChannel !== 'function') return;
+    let channel: BroadcastChannel;
+    try {
+      channel = new BroadcastChannel('vibecomposer-workspace-presence');
+    } catch {
+      return;
+    }
+    const announce = () => channel.postMessage('opened');
+    channel.onmessage = ({ data }) => {
+      if (data !== 'opened' && data !== 'present') return;
+      this.multipleTabsWarning.set(true);
+      if (data === 'opened') channel.postMessage('present');
+    };
+    window.addEventListener('pageshow', announce);
+    destroyRef.onDestroy(() => {
+      window.removeEventListener('pageshow', announce);
+      channel.close();
+    });
+    announce();
+  }
 
   private lastProjectTab = this.projects.projectActivation();
   private readonly projectTabEffect = effect(() => {
@@ -124,12 +173,12 @@ export class AppComponent {
     this.projectMessage.set('Project settings exported.');
   }
 
-  exportMidi(): void {
+  exportMidi(routing: MidiExportRouting = 'project'): void {
     try {
       const project = this.project();
-      const bytes = new Uint8Array(generateCompositionMidi(project, this.midi.drumMapping(), this.preferences.midiPpq()));
+      const { bytes, warning } = exportCompositionMidi(project, this.midi.drumMapping(), this.preferences.midiPpq(), routing);
       downloadProjectFile(new Blob([bytes], { type: 'audio/midi' }), exportFilename(project, this.preferences.exportNameFields()), 'mid');
-      this.projectMessage.set('MIDI exported.');
+      this.projectMessage.set(warning ? `MIDI exported. ${warning}` : 'MIDI exported.');
     } catch (error) {
       this.projectMessage.set(error instanceof Error ? `Could not export MIDI: ${error.message}` : 'Could not export MIDI.');
     }
@@ -156,19 +205,44 @@ export class AppComponent {
     const input = event.currentTarget as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file) return;
+    if (!file || this.openingProject()) return;
 
+    const controller = new AbortController();
+    this.fileOpen = controller;
+    this.openingProject.set(true);
+    const activation = this.projects.projectActivation();
+    // A tab switched during import should never be the target of a replacement.
+    const destination = () => activation === this.projects.projectActivation() ? 'preference' : 'new-tab';
     try {
+      const isMidi = /\.(mid|midi)$/i.test(file.name)
+        || new TextDecoder().decode(await file.slice(0, 4).arrayBuffer()) === 'MThd';
+      if (controller.signal.aborted) return;
+      if (isMidi) {
+        this.projectMessage.set('Reading MIDI…');
+        const { readMidiProjectFile } = await import('./core/ui/midi-file-import');
+        const { project, warnings } = await readMidiProjectFile(file, controller.signal);
+        if (controller.signal.aborted) return;
+        const valid = this.projects.importProject(project, destination());
+        const tracks = project.tracks.length;
+        this.projectMessage.set(valid ? [`Loaded ${project.name} from MIDI (${tracks} ${tracks === 1 ? 'track' : 'tracks'}).`, ...warnings].join(' ')
+          : 'Could not open a project from that MIDI file.');
+        return;
+      }
       const contents = await file.text();
+      if (controller.signal.aborted) return;
       const translation = contents.trimStart().startsWith('<')
-        ? translateJavaConfig(contents, { name: file.name.replace(/\.(xml-config|xml)$/i, '') }) : undefined;
-      const valid = this.projects.importProjectJson(translation ? JSON.stringify(translation.project) : contents);
+        ? translateJavaConfig(contents, { name: file.name.replace(/\.xml$/i, '') }) : undefined;
+      const valid = this.projects.importProjectJson(translation ? JSON.stringify(translation.project) : contents, destination());
       if (translation?.diagnostics.length) console.info('Java XML translation notes:', translation.diagnostics);
       this.projectMessage.set(valid ? `Loaded ${this.project().name}.${translation?.diagnostics.length
         ? ` ${translation.diagnostics.length} translation notes (see console).` : ''}` : 'That project file is invalid or unsupported.');
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.warn(`Could not read project file "${file.name}".`, error);
       this.projectMessage.set(error instanceof Error ? `Could not import: ${error.message}` : 'Could not read that project file.');
+    } finally {
+      this.fileOpen = undefined;
+      this.openingProject.set(false);
     }
   }
 }

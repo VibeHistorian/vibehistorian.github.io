@@ -1,4 +1,4 @@
 {
-  "demoProject": "projects/demo.vibe.json",
+  "demoProject": "demos/demo.vibe.json",
   "recommendedSettings": "settings/recommended.json"
 }

@@ -2,29 +2,11 @@
   "kind": "vibecomposer-ui-preferences",
   "schemaVersion": 1,
   "composeBpmMin": 60,
-  "composeBpmMax": 100,
-  "compactHistory": true,
-  "recordingOtherTracks": true,
-  "recordingMode": "armed",
-  "recordingDiscardOnLoop": true,
-  "recordingLockGrid": false,
-  "recordingCountIn": true,
-  "recordingTick": true,
-  "keyboardNoteInput": true,
-  "keyboardMatchScale": true,
-  "midiPpq": 960,
-  "settingsExplainersAsTooltips": true,
-  "syncScoreMix": true,
-  "scoreChordGrid": false,
-  "scoreNoteShape": "instrument-log",
-  "shrinkPianoRollToVisibleNotes": false,
-  "scoreGhostNotes": true,
-  "scoreOutlineOtherTracks": true,
-  "patternSequencerRowsPerBar": true,
-  "restartPlaybackOnCompose": true,
-  "replaceCurrentProjectTab": false,
-  "replacePresetTracks": true,
+  "composeBpmMax": 120,
+  "accompanimentFitting": true,
+  "drumRerollMode": "kit",
   "generateArrangementVariations": true,
+  "rerollPresenceWithVariations": true,
   "variationRerolls": {
     "allowedKinds": [
       "drum-end-fill",
@@ -64,13 +46,138 @@
       "drum-density": 1
     }
   },
-  "rerollPresenceWithVariations": true,
-  "limitInstrumentsToPool": true,
-  "drumMapping": "auto",
-  "drumRerollMode": "kit",
-  "discardPhraseNotesOnMidiDrop": false,
+  "sectionTypeChances": {
+    "INTRO": {
+      "melody": 20,
+      "bass": 10,
+      "chords": 40,
+      "arpeggio": 25,
+      "drums": 20
+    },
+    "VERSE1": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 30,
+      "arpeggio": 25,
+      "drums": 40
+    },
+    "VERSE2": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 40,
+      "arpeggio": 50,
+      "drums": 50
+    },
+    "VERSE3": {
+      "melody": 50,
+      "bass": 80,
+      "chords": 40,
+      "arpeggio": 70,
+      "drums": 60
+    },
+    "CHORUS1": {
+      "melody": 50,
+      "bass": 90,
+      "chords": 50,
+      "arpeggio": 35,
+      "drums": 60
+    },
+    "CHORUS2": {
+      "melody": 65,
+      "bass": 100,
+      "chords": 60,
+      "arpeggio": 50,
+      "drums": 70
+    },
+    "HALF_CHORUS": {
+      "melody": 0,
+      "bass": 100,
+      "chords": 60,
+      "arpeggio": 50,
+      "drums": 80
+    },
+    "BREAKDOWN": {
+      "melody": 40,
+      "bass": 60,
+      "chords": 60,
+      "arpeggio": 25,
+      "drums": 40
+    },
+    "CHILL": {
+      "melody": 10,
+      "bass": 30,
+      "chords": 70,
+      "arpeggio": 70,
+      "drums": 10
+    },
+    "BUILDUP1": {
+      "melody": 40,
+      "bass": 40,
+      "chords": 10,
+      "arpeggio": 20,
+      "drums": 70
+    },
+    "BUILDUP2": {
+      "melody": 65,
+      "bass": 60,
+      "chords": 20,
+      "arpeggio": 40,
+      "drums": 90
+    },
+    "CHORUS3": {
+      "melody": 80,
+      "bass": 100,
+      "chords": 80,
+      "arpeggio": 80,
+      "drums": 85
+    },
+    "CLIMAX": {
+      "melody": 100,
+      "bass": 100,
+      "chords": 100,
+      "arpeggio": 100,
+      "drums": 100
+    },
+    "OUTRO": {
+      "melody": 50,
+      "bass": 70,
+      "chords": 60,
+      "arpeggio": 40,
+      "drums": 10
+    }
+  },
   "harmonyFollowsMode": "all",
   "manualPhrasesFollowMode": true,
+  "drumMapping": "auto",
+  "normalizeInstrumentLoudness": true,
+  "projectDefaults": {
+    "harmonySettings": {
+      "progressiveVoicing": true
+    }
+  },
+  "compactHistory": true,
+  "recordingOtherTracks": true,
+  "recordingMode": "armed",
+  "recordingDiscardOnLoop": true,
+  "recordingLockGrid": false,
+  "recordingCountIn": true,
+  "recordingTick": true,
+  "keyboardNoteInput": true,
+  "keyboardMatchScale": true,
+  "midiPpq": 960,
+  "settingsExplainersAsTooltips": true,
+  "syncScoreMix": true,
+  "scoreChordGrid": false,
+  "scoreNoteShape": "instrument-log",
+  "shrinkPianoRollToVisibleNotes": false,
+  "scoreGhostNotes": true,
+  "scoreOutlineOtherTracks": true,
+  "patternSequencerRowsPerBar": true,
+  "restartPlaybackOnCompose": true,
+  "replaceCurrentProjectTab": false,
+  "replacePresetTracks": true,
+  "limitInstrumentsToPool": true,
+  "discardPhraseNotesOnMidiDrop": false,
   "exportNameFields": [
     "date",
     "time",
@@ -233,9 +340,9 @@
   },
   "appearance": {
     "arrangementCellBrightness": 0,
-    "arrangementNoteBrightness": -10,
+    "arrangementNoteBrightness": -15,
     "scoreRowBrightness": 0,
-    "scoreGridBrightness": -50,
+    "scoreGridBrightness": 0,
     "windowWidthLimit": "none",
     "panelLayout": "spacious",
     "resetAdjustments": false,
@@ -772,105 +879,5 @@
         "alt": false
       }
     ]
-  },
-  "sectionTypeChances": {
-    "INTRO": {
-      "melody": 20,
-      "bass": 10,
-      "chords": 40,
-      "arpeggio": 25,
-      "drums": 20
-    },
-    "VERSE1": {
-      "melody": 40,
-      "bass": 60,
-      "chords": 30,
-      "arpeggio": 25,
-      "drums": 40
-    },
-    "VERSE2": {
-      "melody": 40,
-      "bass": 60,
-      "chords": 40,
-      "arpeggio": 50,
-      "drums": 50
-    },
-    "VERSE3": {
-      "melody": 50,
-      "bass": 80,
-      "chords": 40,
-      "arpeggio": 70,
-      "drums": 60
-    },
-    "CHORUS1": {
-      "melody": 50,
-      "bass": 90,
-      "chords": 50,
-      "arpeggio": 35,
-      "drums": 60
-    },
-    "CHORUS2": {
-      "melody": 65,
-      "bass": 100,
-      "chords": 60,
-      "arpeggio": 50,
-      "drums": 70
-    },
-    "HALF_CHORUS": {
-      "melody": 0,
-      "bass": 100,
-      "chords": 60,
-      "arpeggio": 50,
-      "drums": 80
-    },
-    "BREAKDOWN": {
-      "melody": 40,
-      "bass": 60,
-      "chords": 60,
-      "arpeggio": 25,
-      "drums": 40
-    },
-    "CHILL": {
-      "melody": 10,
-      "bass": 30,
-      "chords": 70,
-      "arpeggio": 70,
-      "drums": 10
-    },
-    "BUILDUP1": {
-      "melody": 40,
-      "bass": 40,
-      "chords": 10,
-      "arpeggio": 20,
-      "drums": 70
-    },
-    "BUILDUP2": {
-      "melody": 65,
-      "bass": 60,
-      "chords": 20,
-      "arpeggio": 40,
-      "drums": 90
-    },
-    "CHORUS3": {
-      "melody": 80,
-      "bass": 100,
-      "chords": 80,
-      "arpeggio": 80,
-      "drums": 85
-    },
-    "CLIMAX": {
-      "melody": 100,
-      "bass": 100,
-      "chords": 100,
-      "arpeggio": 100,
-      "drums": 100
-    },
-    "OUTRO": {
-      "melody": 50,
-      "bass": 70,
-      "chords": 60,
-      "arpeggio": 40,
-      "drums": 10
-    }
   }
 }

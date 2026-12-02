@@ -14,6 +14,8 @@ import { WorkspaceUiService } from '../../core/ui/workspace-ui.service';
 import { BASE_KEY, effectiveKey } from '../../core/music/harmony';
 import { CompactKnobComponent } from '../../shared/compact-knob.component';
 import { ChordletEditorComponent } from '../harmony/chordlet-editor.component';
+import { Dialog } from '@angular/cdk/dialog';
+import { SettingsDialogComponent } from '../settings/settings-dialog.component';
 
 @Component({
   selector: 'vc-transport-dock',
@@ -53,10 +55,16 @@ export class TransportDockComponent {
   readonly project = this.projects.project;
   readonly seedInput = this.projects.seedInput;
   private readonly preferences = inject(UiPreferencesService);
+  private readonly dialogs = inject(Dialog);
   private readonly injector = inject(Injector);
 
-  toggleComposeRandomization(field: 'randomizeTempoOnCompose' | 'randomizeTransposeOnCompose' | 'randomizeHarmonyOnCompose'): void {
-    this.projects.updateSettings({ [field]: this.project()[field] === false });
+  openProjectSettings(): void {
+    this.dialogs.open(SettingsDialogComponent, { data: 'project', ariaLabelledBy: 'settings-title' });
+  }
+
+  toggleComposeRandomization(field: 'randomizeTempoOnCompose' | 'randomizeTransposeOnCompose' | 'randomizeModeOnCompose' | 'randomizeHarmonyOnCompose'): void {
+    const enabled = this.project()[field] ?? (field !== 'randomizeModeOnCompose');
+    this.projects.updateSettings({ [field]: !enabled });
   }
   readonly key = computed(() => effectiveKey(BASE_KEY, this.project().transposeSemitones ?? 0));
   private readonly generationFeedback = signal<{ project: unknown; message: string } | null>(null);
