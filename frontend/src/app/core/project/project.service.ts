@@ -1,6 +1,6 @@
 import { transferManualParameters } from '../music/manual-phrase-processing';
 import { followHarmonyMode } from '../music/harmony-mode';
-import { MAX_DRUM_SOUNDS } from '../music/drum-instruments';
+import { isDrumPitch, MAX_DRUM_SOUNDS } from '../music/drum-instruments';
 import { projectDrumPitches, reconcileDrumKit } from './project-drum-kit';
 import { ACCOMPANIMENT_ROLES, accompanimentSectionPatch, accompanimentTargets, planAccompanimentReroll } from './project-accompaniment-reroll';
 import { drumKitSectionPatch, rerollDrumKit, type DrumKitRerollScope } from './project-drum-reroll';
@@ -23,7 +23,7 @@ import { validTrackVoicing, type TrackVoicing } from '../music/track-voicing';
 import { decodeProject, isProject, validateMelodyGrids } from './project-codec';
 import { formatProjectJson } from './project-json';
 import { encodeProjectStorage } from './project-storage';
-import { MAX_LOCAL_PHRASE_END_BEAT, MAX_TRACK_NAME_LENGTH } from './project-limits';
+import { MAX_LOCAL_PHRASE_END_BEAT, MAX_SECTION_MEASURES, MAX_TRACK_NAME_LENGTH } from './project-limits';
 import { ProjectPersistence } from './project-persistence';
 import { WorkspaceStorage } from './workspace-storage';
 import { copyDefaultProject, DEFAULT_DRUM_SETTINGS, DEFAULT_PROJECT, DEFAULT_TRACKS } from './project-defaults';
@@ -35,7 +35,7 @@ import { normalizeVolumePercent, validVolumePercent } from '../audio/mix-values'
 import { validInstrumentToneValue, type InstrumentToneKey } from '../audio/instrument-tone';
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { historyContent, preserveAudition, projectDiff } from './project-history';
-import { BASE_KEY, getDiatonicChords, progressionChords, validProgressionChords, type ProgressionChord } from '../music/harmony';
+import { BASE_KEY, MAX_PROGRESSION_CHORDS, getDiatonicChords, progressionChords, validProgressionChords, type ProgressionChord } from '../music/harmony';
 import { generateTrackPresence } from '../music/arrangement-generator';
 import type { ArpeggioSettings, BassSettings, ChordSettings, DrumSettings, PartSettingsPatch, MelodySettings, MelodyGlobalSettings } from '../music/part-settings.model';
 import type { AccompanimentRole, AccompanimentTrack } from '../music/accompaniment-pattern';
@@ -59,7 +59,8 @@ import { contextualRange } from '../music/contextual-randomizer';
 import { DEFAULT_MELODY_GLOBAL } from '../music/melody-global-settings';
 import { DEFAULT_TRACK_POLICIES, chooseMelodyPattern, decodeTrackGenerationPolicy, rerollRoleSettings } from '../music/track-generation';
 import { DEFAULT_INSTRUMENT_POLICIES, decodeInstrumentPolicy, rerollInstruments } from '../music/instrument-generation';
-import { sectionDegrees, sectionProject, sectionValuesEqual, validSectionHarmony } from '../music/section-context';
+import { sameBeatDuration, sectionDegrees, sectionDurationBeats, sectionProject, sectionValuesEqual, validSectionHarmony } from '../music/section-context';
+import type { SectionHarmonyState } from '../music/section-harmony-slots';
 import { baseGenerationHarmony } from '../music/project-harmony';
 import { layOutTrackPhrase, phraseForTrack, resolvedTrackPhrase } from '../music/phrase';
 
@@ -370,8 +371,7 @@ export class ProjectService {
     const next = { ...current, arrangement: current.arrangement.map(change) };
     if (!isProject(next, DEFAULT_SECTION_TYPE_CHANCES, Math.random)) return 'invalid';
     if (JSON.stringify(current) === JSON.stringify(next)) return 'unchanged';
-    this.commit(this.followMode(current, next));
-    return 'changed';
+    return this.commit(this.followMode(current, next));
   }
 
   updateSectionContext(sectionId: string, patch: Partial<{ [K in keyof SectionMusicalContext]: SectionMusicalContext[K] | null }>): PartWorkflowResult {
@@ -398,8 +398,7 @@ export class ProjectService {
     const copied = { ...next, context: next.context ? { ...next.context } : undefined,
       chordDegrees: next.chordDegrees ? [...next.chordDegrees] : undefined,
       customChords: next.customChords?.map(chord => chord ? { ...chord } : null), customDurations: next.customDurations ? [...next.customDurations] : undefined };
-    this.commit(this.followMode(current, { ...current, arrangement: current.arrangement.map(item => item.id === sectionId ? copied : item) }));
-    return 'changed';
+    return this.commit(this.followMode(current, { ...current, arrangement: current.arrangement.map(item => item.id === sectionId ? copied : item) }));
   }
 
   setSectionChord(sectionId: string, index: number, chord: ProgressionChord): void {
@@ -412,6 +411,18 @@ export class ProjectService {
     const displayed = progressionChords(BASE_KEY, contextual.scale, harmony.degrees, harmony.customChords);
     const custom = Array.from({ length: count }, (_, i) => i === index ? chord : displayed[i]);
     this.setSectionMusicalState(sectionId, { chordDegrees: Array.from({ length: count }, (_, i) => degrees[i % degrees.length]), customChords: custom });
+  }
+
+  /** The phrase inspector can repartition chord slots within the existing beat span. */
+  applyPhraseSectionHarmony(sectionId: string, harmony: SectionHarmonyState): PartWorkflowResult {
+    const project = this.state(), section = project.arrangement.find(item => item.id === sectionId);
+    if (!section || !harmony || !Number.isInteger(harmony.measures)
+      || harmony.measures < 1 || harmony.measures > MAX_SECTION_MEASURES) return 'invalid';
+    const { measures, chordDegrees, customChords, customDurations, useMelodyHarmony } = structuredClone(harmony);
+    const next = { ...section, measures, chordDegrees, customChords, customDurations, useMelodyHarmony };
+    if (!validSectionHarmony(next)
+      || !sameBeatDuration(sectionDurationBeats(project, section), sectionDurationBeats(project, next))) return 'invalid';
+    return this.commit({ ...project, arrangement: project.arrangement.map(item => item === section ? next : item) });
   }
 
   editSectionChordList(sectionId: string, action: 'add' | 'remove' | 'move', from = 0, to = 0): void {
@@ -1333,7 +1344,8 @@ export class ProjectService {
       || scorePoint.scope !== undefined && scorePoint.scope !== 'section' && scorePoint.scope !== 'global')) return undefined;
     const count = current.trackRerollCounts?.[role] ?? 0;
     if (scorePoint && count >= 2147483647) return undefined;
-    const source = current.tracks.find((track) => track.role === role) ?? DEFAULT_TRACKS.find(track => track.role === role)!;
+    const defaults = DEFAULT_TRACKS.find(track => track.role === role)!;
+    const source = scorePoint ? current.tracks.find(track => track.role === role) ?? defaults : defaults;
     const nextNumber = current.tracks.reduce((maximum, track) => {
       const match = new RegExp(`^track-${role}-(\\d+)$`).exec(track.id);
       return match ? Math.max(maximum, Number(match[1])) : maximum;
@@ -1341,9 +1353,13 @@ export class ProjectService {
     const id = `track-${role}-${nextNumber}`;
     const channel = assignTrackMidiChannel(role, current.tracks);
     const kit = role === 'drums' && this.behaviorSettings().drumRerollMode === 'kit';
-    const retainedPitches = kit ? projectDrumPitches(current) : [];
-    const drumDefaults = retainedPitches.length === MAX_DRUM_SOUNDS && !retainedPitches.includes(DEFAULT_DRUM_SETTINGS.pitch) && source.role === 'drums'
-      ? { ...DEFAULT_DRUM_SETTINGS, pitch: source.generatorSettings.pitch } : DEFAULT_DRUM_SETTINGS;
+    const retainedPitches = role === 'drums' && (kit || !scorePoint) ? projectDrumPitches(current) : [];
+    let drumDefaults = DEFAULT_DRUM_SETTINGS;
+    if (retainedPitches.length === MAX_DRUM_SOUNDS && !retainedPitches.includes(drumDefaults.pitch)) {
+      // Reuse a supported sound when the kit has no room for the default kick.
+      const pitch = scorePoint && source.role === 'drums' ? source.generatorSettings.pitch : retainedPitches.find(isDrumPitch);
+      if (pitch !== undefined) drumDefaults = { ...drumDefaults, pitch };
+    }
     let track = { ...source, id, name: `${role[0].toUpperCase()}${nextNumber}`, midiChannel: channel,
       mix: { ...source.mix, muted: false, solo: false },
       generatorSettings: copyPartSettings(role === 'drums' ? drumDefaults : source.generatorSettings),
@@ -1351,11 +1367,10 @@ export class ProjectService {
       rerollLocked: false,
       instrumentLocked: false,
       ...(kit ? { drumPan: undefined, parameterLocks: undefined, mix: { ...source.mix, muted: false, solo: false, panPercent: 0 } } : {}),
-      editedPhrase: role === 'drums' ? undefined : source.editedPhrase?.map((note) => ({ ...note })),
+      editedPhrase: undefined,
       phraseGlides: undefined,
-      phraseEdits: role === 'drums' ? undefined : source.phraseEdits?.map(edit => ({ ...edit, notes: edit.notes.map(note => ({ ...note })) })) } as CompositionTrack;
+      phraseEdits: undefined } as CompositionTrack;
     if (scorePoint && !kit) {
-      track = { ...track, editedPhrase: undefined, phraseEdits: undefined } as CompositionTrack;
       const members = [...current.tracks.filter(member => member.role === role), track];
       const seed = this.trackRerollSeed(current, role, count);
       const drumContext = { onlyAdd: true, totalTracks: members.length, reservedPitches: projectDrumPitches(current),
@@ -1806,13 +1821,14 @@ export class ProjectService {
       progressionChords: current.progressionChords ? reorder(current.progressionChords) : undefined });
   }
 
-  setProgression(progression: readonly number[]): void {
-    const chords = getDiatonicChords(BASE_KEY, this.state().scale);
-    if (progression.length < 1 || progression.length > 32
-        || progression.some((degree) => !chords.some((chord) => chord.degree === degree))) {
-      return;
+  setProgression(progression: readonly number[], custom?: readonly (ProgressionChord | null)[]): PartWorkflowResult {
+    const current = this.state(), chords = getDiatonicChords(BASE_KEY, current.scale);
+    if (progression.length < 1 || progression.length > MAX_PROGRESSION_CHORDS
+        || progression.some(degree => !chords.some(chord => chord.degree === degree))
+        || !validProgressionChords(custom, progression.length)) {
+      return 'invalid';
     }
-    this.commit({ ...this.state(), progression: [...progression], progressionChords: undefined });
+    return this.commit({ ...current, progression: [...progression], progressionChords: custom });
   }
 
   generateProgression(sectionId?: string, allSections = false, useProjectSeed = false): void {

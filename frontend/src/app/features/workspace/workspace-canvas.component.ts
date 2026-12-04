@@ -5,10 +5,12 @@ import { drumSelectionSlot, projectDrumPitches, resolvedDrumSlots } from '../../
 import { MenuSelectComponent } from '../../shared/menu-select.component';
 import { INSTRUMENT_MENU_GROUPS, DRUM_MENU_GROUPS } from './instrument-menu-groups';
 import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
+import { shortcutLabel } from '../../core/ui/shortcuts';
 import { ContextMenuComponent, type ContextMenuItem, type ContextMenuAction } from '../../shared/context-menu.component';
 import { DuplicateTrackDialogComponent } from '../tracks/duplicate-track-dialog.component';
 import { Dialog } from '@angular/cdk/dialog';
 import { Overlay } from '@angular/cdk/overlay';
+import { CdkScrollable } from '@angular/cdk/scrolling';
 import { TrackPresetDialogComponent } from '../tracks/track-preset-dialog.component';
 import { BUILTIN_TRACK_PRESETS, BUILTIN_MULTI_ROLE_PRESETS } from '../../core/project/builtin-track-presets';
 import type { TrackPreset } from '../../core/project/track-presets';
@@ -40,7 +42,7 @@ import type { CompositionProject } from '../../core/project/project.model';
 import type { PartSettingsScope } from '../../core/project/part-settings-scope';
 import type { TrackGenerationPolicyPatch, InstrumentGenerationPolicy, InstrumentPool } from '../../core/music/generation-policy.model';
 import { DEFAULT_MIX, DEFAULT_TRACKS } from '../../core/project/project-defaults';
-import { AudioPlaybackService } from '../../core/audio/audio-playback.service';
+import { AudioPlaybackService, type HeldAudition } from '../../core/audio/audio-playback.service';
 import { shouldGenerateTrackInSection } from '../../core/music/arrangement-generator';
 import { DRUM_INSTRUMENTS, MAX_DRUM_SOUNDS } from '../../core/music/drum-instruments';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
@@ -57,7 +59,7 @@ import { ArrangementOverviewComponent } from '../arrangement/arrangement-overvie
 import { ScoreCanvasComponent } from '../score/score-canvas.component';
 import { harmonicNotePitchBounds } from '../score/score-geometry';
 import { ScoreChordLabelsDirective } from '../score/score-chord-labels.directive';
-import type { ScoreCanvasNote, ScoreCanvasTrack, ScoreTimeFocus, ScoreViewport } from '../score/score-canvas.component';
+import type { ScoreAudition, ScoreCanvasNote, ScoreCanvasTrack, ScoreTimeFocus, ScoreViewport } from '../score/score-canvas.component';
 import { EditWorkspaceComponent } from '../edit/edit-workspace.component';
 import { PartSettingsEditorComponent } from '../part-settings/part-settings-editor.component';
 import { PartScopeActionsComponent } from '../part-settings/part-scope-actions.component';
@@ -90,7 +92,7 @@ const ROLE_NAMES: Readonly<Record<ArrangedPart, string>> = {
 
 @Component({
   selector: 'vc-workspace-canvas',
-  imports: [TooltipDirective, ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent],
+  imports: [TooltipDirective, ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent, CdkScrollable],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '(window:resize)': 'updatePartSettingsLayout()' },
   templateUrl: './workspace-canvas.component.html',
@@ -247,6 +249,7 @@ export class WorkspaceCanvasComponent {
   readonly maximumGlide = MAX_GLIDE_MS;
   readonly voiceModeOptions = VOICE_MODES.map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) }));
   readonly preferences = inject(UiPreferencesService);
+  readonly fineGlideShortcut = computed(() => this.preferences.shortcuts().fineGlide.map(shortcutLabel).join(' or '));
   readonly drumPanIsAutomatic = drumPanIsAutomatic;
   readonly projects = inject(ProjectService);
   readonly playback = inject(AudioPlaybackService);
@@ -499,7 +502,7 @@ export class WorkspaceCanvasComponent {
       roles.size === 1 && roles.has(role) ? ARRANGED_PARTS : [role]));
   }
   readonly editing = signal(false);
-  private selectionBeforeEditing: SettingsSelection | null = null;
+  private workspaceBeforeEditing: { selection: SettingsSelection; partPanelExpanded: boolean } | null = null;
   readonly hiddenTracks = signal(new Set<string>());
   readonly editingHiddenTracks = new Set<string>();
   readonly collapsedGroups = signal(new Set<ArrangedPart>(ARRANGED_PARTS));
@@ -568,6 +571,11 @@ export class WorkspaceCanvasComponent {
   readonly scoreTimelineBeats = computed(() => this.scoreTimelineBounds().endBeat - this.scoreTimelineBounds().startBeat);
   private readonly recording = inject(LiveRecordingService);
   readonly scorePlayheadFlashing = computed(() => this.editing() && this.recording.countInFlash());
+  readonly scoreRecordingColumnBeat = computed(() => {
+    if (!this.editing() || !this.editor()?.recordingBeatColumn()) return null;
+    const recordingBeat = this.recording.phraseBeat();
+    return recordingBeat === null ? null : Math.floor(this.editStartBeat() + recordingBeat);
+  });
   readonly scorePlayheadPercent = computed(() => {
     const recordingBeat = this.editing() ? this.recording.phraseBeat() : null;
     const beat = recordingBeat === null ? this.playback.beat() : recordingBeat + this.editStartBeat();
@@ -723,8 +731,9 @@ export class WorkspaceCanvasComponent {
     const editor = this.editor();
     if (!this.editing() || !editor || !this.preferences.scoreGhostNotes()) return [];
     const editedIds = new Set(editor.editedTracks().map(track => track.id));
+    const displayedRoles = this.displayedRoles();
     const { startBeat: start, endBeat: end } = this.scoreDraftBounds();
-    return this.scoreNotes().filter(note => !editedIds.has(note.part)
+    return this.scoreNotes().filter(note => displayedRoles.has(note.color) && !editedIds.has(note.part)
       && note.startBeat < end && note.startBeat + note.durationBeats > start);
   });
   applyOnEmptyMiddleClick(event: MouseEvent): void {
@@ -740,18 +749,36 @@ export class WorkspaceCanvasComponent {
   }
   canvasNoteAdded(position: { trackId?: string; midi: number; startBeat: number; durationBeats?: number; velocity?: number }): void {
     this.editor()?.addNoteAt({ ...position, startBeat: position.startBeat - this.editStartBeat() });
-    const note = this.editor()?.selectedNote();
-    if (note) void this.playback.audition(this.selectedTrack(), [note], this.project());
   }
   canvasNotesChanged(change: { notes: readonly import('../../core/music/phrase-note').PhraseNote[]; duplicate: boolean }): void {
     this.editor()?.replaceNotes(change.notes.map(note => ({ ...note, startBeat: note.startBeat - this.editStartBeat() })), change.duplicate);
   }
-  auditionCanvasNotes(notes: readonly import('../../core/music/phrase-note').PhraseNote[]): void {
+  private canvasAuditions: HeldAudition[] = [];
+  private cancelCanvasAuditions(): void {
+    for (const audition of this.canvasAuditions) audition.cancel();
+    this.canvasAuditions = [];
+  }
+  auditionCanvasNotes(request: ScoreAudition): void {
+    if (request === 'release') {
+      for (const audition of this.canvasAuditions) audition.release();
+      return;
+    }
+    this.cancelCanvasAuditions();
+    if (request === 'cancel') return;
     const editor = this.editor();
     if (!editor) return;
+    if ('placement' in request) {
+      const position = request.placement;
+      const note = editor.noteForPlacement({ ...position, startBeat: position.startBeat - this.editStartBeat() });
+      const track = note && editor.editedTracks().find(track => track.id === note.trackId);
+      if (note && track) this.canvasAuditions.push(this.playback.holdAudition(track, [note], this.project()));
+      return;
+    }
     for (const track of editor.editedTracks()) {
-      const owned = notes.filter(note => editor.notes().some(draft => draft.id === note.id && draft.trackId === track.id));
-      if (owned.length) void this.playback.audition(track, owned, this.project());
+      const owned = request.notes.filter(note => editor.notes().some(draft => draft.id === note.id && draft.trackId === track.id));
+      if (!owned.length) continue;
+      if (request.held) this.canvasAuditions.push(this.playback.holdAudition(track, owned, this.project()));
+      else void this.playback.audition(track, owned, this.project());
     }
   }
   canvasSplit(position: { id: string; beat: number }): void {
@@ -976,7 +1003,10 @@ export class WorkspaceCanvasComponent {
   private openPhraseEditor(trackId: string, note?: ScoreNote): void {
     const project = this.project();
     if (this.editing() || !project.tracks.some(track => track.id === trackId)) return;
-    this.selectionBeforeEditing = this.workspaceUi.captureSettingsSelection();
+    this.workspaceBeforeEditing = {
+      selection: this.workspaceUi.captureSettingsSelection(),
+      partPanelExpanded: this.partPanelExpanded(),
+    };
     const target = this.settingsTarget();
     const sectionId = 'sectionId' in target ? target.sectionId : this.selectedSectionId() ?? project.arrangement[0]?.id ?? null;
     const sections = this.timeline().sections;
@@ -992,14 +1022,17 @@ export class WorkspaceCanvasComponent {
     this.editingNoteId.set(note?.id ?? null);
     this.editNoteBeat.set(note ? note.startBeat - startBeat : null);
     this.projects.beginPhraseHistory();
+    this.partPanelExpanded.set(false);
     this.editing.set(true);
   }
 
   closeEditor(): void {
-    if (this.selectionBeforeEditing) {
-      this.workspaceUi.restoreSettingsSelection(this.selectionBeforeEditing);
-      this.selectionBeforeEditing = null;
+    if (this.workspaceBeforeEditing) {
+      this.workspaceUi.restoreSettingsSelection(this.workspaceBeforeEditing.selection);
+      this.partPanelExpanded.set(this.workspaceBeforeEditing.partPanelExpanded);
+      this.workspaceBeforeEditing = null;
     }
+    this.cancelCanvasAuditions();
     this.editing.set(false);
     this.editingNoteId.set(null);
     this.editNoteBeat.set(null);
@@ -1007,6 +1040,7 @@ export class WorkspaceCanvasComponent {
   }
 
   ngOnDestroy(): void {
+    this.cancelCanvasAuditions();
     if (this.editing()) this.projects.endPhraseHistory();
   }
 

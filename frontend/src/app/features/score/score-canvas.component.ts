@@ -15,7 +15,8 @@ import type { ModifierState } from '../../core/ui/modifier-observer';
 import {
   AfterViewInit, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, computed, effect, inject, input, output, signal, untracked, viewChild,
 } from '@angular/core';
-import type { Application as PixiApplication, Color as PixiColor, Graphics as PixiGraphics, Sprite, StrokeStyle } from 'pixi.js';
+import type { Application as PixiApplication, Color as PixiColor, Container, Graphics as PixiGraphics, Sprite, StrokeStyle } from 'pixi.js';
+import * as pixi from './score-pixi';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
 import type { PhraseSource } from '../../core/music/phrase';
 import { snapMidiToScale, type PhraseDragMode } from '../../core/music/phrase-edit';
@@ -31,7 +32,25 @@ import {
 import {
   addHitArea, boxNoteIds, HIT_BUCKET_WIDTH, hitAreaAt, noteDragZone, type NoteHitArea as HitArea,
 } from './score-hit-testing';
-import { previewScoreDrag, scoreDragChanged, type ScoreDrag, type ScoreInteractionPreview } from './score-interaction';
+import { placementDragDuration, previewScoreDrag, scoreDragChanged, type ScoreDrag, type ScoreInteractionPreview } from './score-interaction';
+
+interface ScorePlacement {
+  readonly trackId?: string;
+  readonly midi: number;
+  readonly startBeat: number;
+}
+
+interface ScorePlacementDrag {
+  readonly position: ScorePlacement;
+  readonly pointerId: number;
+  readonly clientX: number;
+  readonly initialDuration: number;
+  currentX?: number;
+  durationBeats: number;
+}
+
+export type ScoreAudition = { readonly notes: readonly PhraseNote[]; readonly held: boolean }
+  | { readonly placement: ScorePlacement } | 'release' | 'cancel';
 
 export interface ScoreCanvasTrack {
   readonly id: string;
@@ -136,6 +155,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly timelineStartBeat = input(0);
   readonly playheadFlashing = input(false);
   readonly playheadPercent = input.required<number>();
+  readonly recordingColumnBeat = input<number | null>(null);
   readonly selectedTrackId = input.required<string>();
   readonly hiddenTrackIds = input.required<ReadonlySet<string>>();
   readonly editBounds = input<ScoreSectionFocus | null>(null);
@@ -152,7 +172,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly glideOrigin = input(0);
   readonly glideDisabled = input(false);
   readonly glideStroke = output<readonly GlideSegment[]>();
-  readonly glideLaneHeight = VELOCITY_HEIGHT;
+  readonly laneScaleHeight = VELOCITY_HEIGHT;
   private readonly viewportTime = signal<ScoreTimeGeometry>({ width: 0, horizontalScale: 1, horizontalOffset: 0, totalBeats: 1 });
   readonly glideTime = computed(() => {
     const time = this.viewportTime();
@@ -170,8 +190,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly selectedNoteIds = input<readonly string[]>([]);
   readonly snapBeats = input(0.25);
   readonly placementDuration = input(0.5);
-  private placementPreview: { trackId?: string; midi: number; startBeat: number } | null = null;
+  private placementPreview: ScorePlacement | null = null;
   private placementPointer: { clientX: number; clientY: number } | null = null;
+  private placementDrag: ScorePlacementDrag | null = null;
   readonly snapToScale = input(true);
   readonly scalePitchClasses = input<readonly number[]>([]);
   private middlePress: { pointerId: number; startedEmpty: boolean; canApply: boolean } | null = null;
@@ -179,11 +200,11 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly notesChanged = output<{ notes: readonly PhraseNote[]; duplicate: boolean }>();
   readonly splitRequested = output<{ id: string; beat: number }>();
   readonly deleteRequested = output<string>();
-  readonly auditionRequested = output<readonly PhraseNote[]>();
+  readonly auditionRequested = output<ScoreAudition>();
   private lastAudition = 0;
   readonly noteChanged = output<PhraseNote>();
   readonly applyRequested = output<void>();
-  readonly noteAdded = output<{ trackId?: string; midi: number; startBeat: number }>();
+  readonly noteAdded = output<ScorePlacement & { durationBeats: number }>();
   readonly keyboardLabelRows = computed(() => keyboardLabelLayout(this.gutterRows(), this.keyboardLabelsByPitch()));
   readonly gutterRows = signal<readonly { midi: number; label: string; tooltip?: string; y: number; height: number; drum: boolean; black: boolean; inScale: boolean }[]>([]);
   readonly octaveLines = signal<readonly { midi: number; y: number; height: number; opacity: number }[]>([]);
@@ -197,7 +218,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private drumHeight = 0;
   private seekOnsets: { id: string; x: number; beat: number; midi: number; drum: boolean }[] = [];
   private seekDrag: { pointerId: number; x: number; y: number; moved: boolean; beat?: number } | null = null;
-  private drag: ScoreDrag<ScoreCanvasNote> | null = null;
+  private drag: (ScoreDrag<ScoreCanvasNote> & { readonly heldAudition: boolean }) | null = null;
   private box: { x: number; y: number; endX: number; endY: number; pointerId: number; previous: readonly string[]; split?: boolean; delete?: boolean; select?: boolean } | null = null;
   private shape: { mode: 'pitch' | 'velocity'; pointerId: number; notes: Map<string, PhraseNote> } | null = null;
   private readonly touches = new Map<number, { x: number; y: number }>();
@@ -272,6 +293,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private readonly horizontalContent = viewChild<ElementRef<HTMLDivElement>>('horizontalContent');
   private readonly verticalScroll = viewChild<ElementRef<HTMLDivElement>>('verticalScroll');
   private readonly verticalContent = viewChild<ElementRef<HTMLDivElement>>('verticalContent');
+  private recordingLayer?: { container: Container; grid: PixiGraphics; column: Sprite };
   private staticGraphics?: PixiGraphics;
   private staticSprite?: Sprite;
   private staticTextureLimit = 0;
@@ -290,6 +312,12 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     const glowColors = new Map(ARRANGED_PARTS.map(role => [role, parse(COLORS[role].note).toNumber()]));
     return { accent: accent.toNumber(), alpha: accent.alpha, flash: new Color(flash).toNumber(), glowColors };
   });
+  private readonly recordingColumnActive = computed(() => this.recordingColumnBeat() !== null);
+  private readonly recordingColumnTint = computed(() => {
+    this.preferences.appearance();
+    const Color = this.colorClass!;
+    return new Color(getComputedStyle(document.documentElement).getPropertyValue('--text-primary').trim()).toNumber();
+  });
   private readonly modifiers = inject(ModifierKeysService);
   private stopModifiers?: () => void;
   private readonly midi = inject(MidiOutputService);
@@ -298,6 +326,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     this.midi.drumMapping();
     this.drumSlots();
     const editable = this.editable();
+    if (!editable && (this.placementDrag || this.drag)) this.onPointerCancel();
     if (editable && !this.wasEditable) {
       this.overviewViewport = { horizontalScale: this.horizontalScale, horizontalOffset: this.horizontalOffset,
         verticalScale: this.verticalScale, verticalOffset: this.verticalOffset };
@@ -326,6 +355,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     this.snapToScale();
     this.scalePitchClasses();
     this.recordingPitches();
+    this.recordingColumnActive();
     this.notesReady();
     this.ghostNotes();
     this.overviewNotePitchBounds();
@@ -348,6 +378,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private readonly playheadEffect = effect(() => {
     this.playhead = this.playheadPercent();
     this.playheadFlashing();
+    this.recordingColumnBeat();
     this.selectedNoteIds();
     this.placementDuration();
     this.requestDraw();
@@ -363,7 +394,6 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private playhead = 0;
   private hoverX: number | null = null;
   private hoveredNote: { area: NoteHitArea; zone: 'start' | 'move' | 'duration' | 'velocity' } | null = null;
-  private focusedNoteIndex = -1;
   private destroyed = false;
   private width = 0;
   private height = 0;
@@ -388,6 +418,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.stopModifiers?.();
+    if (this.placementDrag || this.drag?.heldAudition) this.auditionRequested.emit('cancel');
     this.destroyed = true;
     this.resizeObserver?.disconnect();
     const canvas = this.app?.canvas;
@@ -398,12 +429,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     canvas?.removeEventListener('pointercancel', this.onPointerCancel);
     canvas?.removeEventListener('lostpointercapture', this.onLostPointerCapture);
     canvas?.removeEventListener('auxclick', this.onAuxClick);
-    canvas?.removeEventListener('dblclick', this.onDoubleClick);
     canvas?.removeEventListener('pointermove', this.onPointerMove);
     canvas?.removeEventListener('pointerleave', this.onPointerLeave);
-    canvas?.removeEventListener('keydown', this.onCanvasKeydown);
-    canvas?.removeEventListener('focus', this.onCanvasFocus);
-    canvas?.removeEventListener('blur', this.onCanvasBlur);
     canvas?.removeEventListener('wheel', this.onCanvasWheel);
     canvas?.removeEventListener('webglcontextrestored', this.onContextRestored);
     this.staticSprite?.destroy({ texture: true, textureSource: true });
@@ -414,7 +441,6 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private async initializeRenderer(host: HTMLDivElement): Promise<void> {
     let app: PixiApplication | undefined;
     try {
-      const pixi = await import('./score-pixi');
       if (this.destroyed) return;
       this.colorClass = pixi.Color;
       app = new pixi.Application();
@@ -470,7 +496,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       canvas.style.outline = 'none';
       canvas.setAttribute('role', 'application');
       canvas.setAttribute('tabindex', '0');
-      canvas.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight ArrowUp ArrowDown Enter');
+      canvas.setAttribute('aria-label', 'Song score');
+      canvas.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
       host.appendChild(canvas);
       canvas.addEventListener('click', this.onCanvasClick);
       canvas.addEventListener('contextmenu', this.onContextMenu);
@@ -479,12 +506,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       canvas.addEventListener('pointercancel', this.onPointerCancel);
       canvas.addEventListener('lostpointercapture', this.onLostPointerCapture);
       canvas.addEventListener('auxclick', this.onAuxClick);
-      canvas.addEventListener('dblclick', this.onDoubleClick);
       canvas.addEventListener('pointermove', this.onPointerMove);
       canvas.addEventListener('pointerleave', this.onPointerLeave);
-      canvas.addEventListener('keydown', this.onCanvasKeydown);
-      canvas.addEventListener('focus', this.onCanvasFocus);
-      canvas.addEventListener('blur', this.onCanvasBlur);
       // A non-passive listener is required to suppress browser Ctrl+wheel zoom.
       canvas.addEventListener('wheel', this.onCanvasWheel, { passive: false });
       canvas.addEventListener('webglcontextrestored', this.onContextRestored);
@@ -603,14 +626,10 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   }
 
   private readonly onCanvasClick = (event: MouseEvent): void => {
-    if (event.detail > 0) this.pointerFocused = true;
     if (this.suppressClick) { this.suppressClick = false; return; }
     if (this.editable()) return;
     if (event.button && event.button !== 0) return;
     const area = this.hitAreaAt(event);
-    this.focusedNoteIndex = area ? this.hitAreas.indexOf(area) : -1;
-    this.describeCanvas(area?.note);
-    this.requestDraw();
     if (area) {
       if (this.preferences.matchesShortcut('editScoreNote', event)) this.noteSelected.emit(area.note);
       else if (this.preferences.matchesShortcut('selectScoreNoteTrack', event)) this.noteTrackSelected.emit(area.note);
@@ -651,6 +670,13 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
     const canvas = this.app?.canvas;
     if (!canvas) return;
+    if (this.placementDrag) {
+      if (this.placementDrag.pointerId === event.pointerId) {
+        this.updatePlacementDrag(this.placementDrag, event.clientX, event);
+        this.requestDraw('overlay');
+      }
+      return;
+    }
     const bounds = canvas.getBoundingClientRect();
     if (this.seekDrag && this.seekDrag.pointerId === event.pointerId) {
       this.updateSeekDrag(event, bounds);
@@ -658,7 +684,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
     this.hoverX = Math.min(this.width, Math.max(0, (event.clientX - bounds.left) * this.width / Math.max(1, bounds.width)));
     const y = (event.clientY - bounds.top) * this.height / Math.max(1, bounds.height);
-    if (this.drag && (!this.drag.timeScale || this.drag.currentPointer || event.clientX !== this.drag.x)) {
+    if (this.drag && this.drag.pointerId === event.pointerId
+      && (!this.drag.timeScale || this.drag.currentPointer || event.clientX !== this.drag.x)) {
       const drag = this.drag;
       drag.currentPointer = { x: event.clientX, y: event.clientY };
       const dx = (event.clientX - drag.x) * this.width / Math.max(1, bounds.width);
@@ -682,9 +709,10 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         snapSelectionEdge,
       });
       drag.current = drag.preview.find(note => note.id === drag.note.id) ?? drag.note;
-      const pitchChanged = drag.preview.some((note, index) => note.midi !== previousPreview[index]?.midi);
+      const pitchChanged = drag.preview.length !== previousPreview.length
+        || drag.preview.some((note, index) => note.midi !== previousPreview[index]?.midi);
       if (pitchChanged || (drag.mode === 'velocity' && performance.now() - this.lastAudition > 300)) {
-        this.auditionRequested.emit(drag.preview);
+        this.auditionRequested.emit({ notes: drag.preview, held: drag.heldAudition });
         this.lastAudition = performance.now();
       }
       this.suppressClick ||= Math.abs(dx) + Math.abs(dy) > 3;
@@ -769,45 +797,6 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     this.requestDraw(this.editable() ? 'overlay' : 'guides');
   };
 
-  private readonly onCanvasFocus = (): void => {
-    if (this.focusedNoteIndex < 0 && this.hitAreas.length > 0) {
-      this.focusedNoteIndex = 0;
-      this.describeCanvas(this.hitAreas[0].note);
-      this.requestDraw();
-    }
-  };
-
-  private pointerFocused = false;
-  private readonly onCanvasBlur = (): void => { this.pointerFocused = false; };
-
-  private readonly onCanvasKeydown = (event: KeyboardEvent): void => {
-    if (this.hitAreas.length === 0) return;
-    if (!this.pointerFocused && (event.key === 'ArrowRight' || event.key === 'ArrowDown')) {
-      event.preventDefault();
-      this.focusedNoteIndex = (this.focusedNoteIndex + 1 + this.hitAreas.length) % this.hitAreas.length;
-    } else if (!this.pointerFocused && (event.key === 'ArrowLeft' || event.key === 'ArrowUp')) {
-      event.preventDefault();
-      this.focusedNoteIndex = this.focusedNoteIndex <= 0 ? this.hitAreas.length - 1 : this.focusedNoteIndex - 1;
-    } else if (event.key === 'Enter' && this.focusedNoteIndex >= 0 && this.focusedNoteIndex < this.hitAreas.length) {
-      event.preventDefault();
-      this.noteSelected.emit(this.hitAreas[this.focusedNoteIndex].note);
-      return;
-    } else {
-      return;
-    }
-    const note = this.hitAreas[this.focusedNoteIndex].note;
-    this.describeCanvas(note);
-    this.requestDraw();
-  };
-
-  private describeCanvas(note?: ScoreCanvasNote): void {
-    const canvas = this.app?.canvas;
-    if (!canvas) return;
-    canvas.setAttribute('aria-label', note
-      ? `Song score. Selected ${note.color} note, pitch ${note.midi}, velocity ${note.velocity}. Use arrow keys to choose a note and Enter to edit.`
-      : `Song score with ${this.hitAreas.length} notes. Use arrow keys to choose a note and Enter to edit.`);
-  }
-
   private hitAreaAt(event: MouseEvent | PointerEvent): NoteHitArea | undefined {
     const canvas = this.app?.canvas;
     if (!canvas) return undefined;
@@ -878,6 +867,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         this.touchGesture = true;
         this.suppressClick = true;
         this.touchTap = null;
+        if (this.placementDrag || this.drag?.heldAudition) this.auditionRequested.emit('cancel');
+        if (this.placementDrag) this.app.canvas.style.cursor = 'default';
+        this.placementDrag = null;
         this.drag = null;
         this.box = null;
         this.shape = null;
@@ -887,12 +879,13 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         return;
       }
       if (this.touchGesture) return;
-      // Defer empty-space note creation until release so a pinch cannot add a note.
-      if (this.editable() && !this.hitAreaAt(event)) {
+      // Defer empty-space touch seeking so a pinch cannot move the playhead.
+      if (!this.placementDrag && this.editable() && !this.hitAreaAt(event)) {
         this.touchTap = { x: event.clientX, y: event.clientY };
         return;
       }
     }
+    if (this.placementDrag) return;
     if (event.button === 0) this.suppressClick = false;
     if (event.button === 1) {
       event.preventDefault();
@@ -906,7 +899,6 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     if (!this.editable() || !this.app) return;
     event.preventDefault();
     this.app.canvas.focus?.();
-    this.pointerFocused = true;
     const area = this.hitAreaAt(event);
     if (this.preferences.matchesShortcut('applyPhrase', event)) this.middlePress = { pointerId: event.pointerId, startedEmpty: this.emptyCanvasPoint(event), canApply: false };
     const bounds = this.app.canvas.getBoundingClientRect();
@@ -959,8 +951,13 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     if (matches('boxSelect') || matches('boxExtend') || (area && (matches('splitNote') || matches('deleteNote')))) {
       this.box = { x, y, endX: x, endY: y, pointerId: event.pointerId, previous: matches('boxExtend') ? this.selectedNoteIds() : [], split: matches('splitNote'), delete: matches('deleteNote'), select: matches('boxSelect') || matches('boxExtend') };
     } else if (!area && (matches('addNote') || matches('addNoteFree')) && !matches('shapePitch')) {
-      this.selectionChanged.emit([]);
-      this.onDoubleClick(event);
+      const position = this.placementAt(event);
+      if (!position) return;
+      const duration = Math.min(this.placementDuration(), this.placementRoom(position));
+      this.placementDrag = { position, pointerId: event.pointerId, clientX: event.clientX,
+        initialDuration: duration, durationBeats: duration };
+      this.app.canvas.style.cursor = 'ew-resize';
+      this.auditionRequested.emit({ placement: position });
     } else if (matches('shapePitch') || matches('shapeVelocity')) {
       this.shape = { mode: matches('shapeVelocity') ? 'velocity' : 'pitch', pointerId: event.pointerId, notes: new Map() };
       this.onPointerMove(event);
@@ -975,22 +972,35 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       const gesture = noteGestures.find(id => matches(id));
       const gestureModifiers = gesture ? this.preferences.shortcuts()[gesture].find(b => b.kind === 'mouse'
         && (!b.ctrl || event.ctrlKey || event.metaKey) && (!b.shift || event.shiftKey) && (!b.alt || event.altKey)) : undefined;
+      const heldAudition = leftDrag && event.pointerType !== 'touch';
       this.drag = { note: area.note, x: event.clientX, y: event.clientY, pointerId: event.pointerId,
-        current: area.note, mode, originals, preview: originals, gestureModifiers, timeScale, velocityAnchor,
+        current: area.note, mode, originals, preview: originals, gestureModifiers, timeScale, velocityAnchor, heldAudition,
         duplicate: !timeScale && matches('duplicateNotes'), lockPitch: area.note.color === 'drums' };
-      this.auditionRequested.emit(originals);
+      this.auditionRequested.emit({ notes: originals, held: heldAudition });
       this.lastAudition = performance.now();
-    } else if (matches('addNote') || matches('addNoteFree')) {
-      this.selectionChanged.emit([]);
-      this.onDoubleClick(event);
     }
     this.placementPreview = null;
-    this.app.canvas.setPointerCapture(event.pointerId);
+    if (event.isTrusted) this.app.canvas.setPointerCapture(event.pointerId);
     this.hoveredNote = null;
     this.requestDraw();
   };
 
   private readonly onPointerUp = (event: PointerEvent): void => {
+    const placement = this.placementDrag;
+    if (placement?.pointerId === event.pointerId && event.button === 0) {
+      this.updatePlacementDrag(placement, event.clientX, event);
+      this.placementDrag = null;
+      this.placementPointer = null;
+      this.auditionRequested.emit('release');
+      const canvas = this.app?.canvas;
+      if (canvas) {
+        canvas.style.cursor = 'default';
+        if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      }
+      if (this.editable()) this.noteAdded.emit({ ...placement.position, durationBeats: placement.durationBeats });
+      this.requestDraw('overlay');
+      return;
+    }
     if (this.seekDrag && this.seekDrag.pointerId === event.pointerId && this.app) {
       const canvas = this.app.canvas;
       this.updateSeekDrag(event, canvas.getBoundingClientRect());
@@ -1036,8 +1046,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
     if (this.drag?.pointerId === event.pointerId) {
       const changed = scoreDragChanged(this.drag);
-      const { current, preview, duplicate, velocityAnchor, originals } = this.drag;
+      const { current, preview, duplicate, velocityAnchor, originals, heldAudition } = this.drag;
       this.drag = null;
+      if (heldAudition) this.auditionRequested.emit('release');
       if (changed) {
         if (preview.length === 1 && !duplicate) this.noteChanged.emit(current);
         else {
@@ -1062,6 +1073,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     if (event) this.touches.delete(event.pointerId);
     else this.touches.clear();
     this.placementPreview = null;
+    if (this.placementDrag || this.drag?.heldAudition) this.auditionRequested.emit('cancel');
+    if (this.placementDrag && this.app) this.app.canvas.style.cursor = 'default';
+    this.placementDrag = null;
     if (!event || this.seekDrag?.pointerId === event.pointerId) this.seekDrag = null;
     this.pinch = null;
     this.touchTap = null;
@@ -1072,7 +1086,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   };
   private readonly onLostPointerCapture = (event: PointerEvent): void => {
     if (this.seekDrag?.pointerId === event.pointerId) this.seekDrag = null;
-    if (this.drag?.pointerId === event.pointerId && (this.drag.timeScale || this.drag.velocityAnchor !== undefined)) this.onPointerCancel(event);
+    if (this.placementDrag?.pointerId === event.pointerId || this.drag?.pointerId === event.pointerId) this.onPointerCancel(event);
   };
   private readonly onAuxClick = (event: MouseEvent): void => {
     if (!this.preferences.matchesShortcut('applyPhrase', event)) return;
@@ -1093,7 +1107,19 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       ? this.placementAt({ ...gesture, clientX: event.clientX, clientY: event.clientY } as MouseEvent) : null;
   }
   private readonly onModifiersChanged = (state: ModifierState): void => {
-    if (!state.active) { if (this.placementPointer) this.onPointerLeave(); return; }
+    if (!state.active) {
+      if (this.placementDrag || this.drag) this.onPointerCancel();
+      if (this.placementPointer) this.onPointerLeave();
+      return;
+    }
+    const placement = this.placementDrag;
+    if (placement) {
+      if (placement.currentX !== undefined) {
+        this.updatePlacementDrag(placement, placement.currentX, state);
+        this.requestDraw('overlay');
+      }
+      return;
+    }
     if (this.drag?.duplicate || (this.drag?.timeScale && this.drag.currentPointer)) {
       const { x, y } = this.drag.currentPointer ?? this.drag;
       this.onPointerMove({ clientX: x, clientY: y, pointerId: this.drag.pointerId,
@@ -1115,13 +1141,22 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     if (previous?.midi !== next?.midi || previous?.startBeat !== next?.startBeat || previous?.trackId !== next?.trackId
       || !!previous !== !!next || previousZone !== this.hoveredNote?.zone) this.requestDraw();
   };
-  private readonly onDoubleClick = (event: MouseEvent): void => {
-    if (event.detail > 1 || !(this.preferences.matchesShortcut('addNote', event) || this.preferences.matchesShortcut('addNoteFree', event))
-      || this.preferences.matchesGesture('shapePitch', event)) return;
-    const position = this.placementAt(event);
-    if (position) this.noteAdded.emit(position);
-  };
-  private placementAt(event: MouseEvent): { trackId?: string; midi: number; startBeat: number } | null {
+  private placementRoom(position: ScorePlacement): number {
+    const timelineEnd = (this.model?.timelineStartBeat ?? 0) + (this.model?.totalBeats ?? 1);
+    return (this.editBounds()?.endBeat ?? timelineEnd) - position.startBeat;
+  }
+  private updatePlacementDrag(drag: ScorePlacementDrag, clientX: number, modifiers: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'>): void {
+    const dx = clientX - drag.clientX;
+    if (drag.currentX === undefined && Math.abs(dx) < 3) return;
+    const bounds = this.app?.canvas.getBoundingClientRect();
+    if (!bounds) return;
+    drag.currentX = clientX;
+    const { totalBeats, horizontalScale } = this.timeGeometry;
+    const delta = dx * totalBeats / (Math.max(1, bounds.width) * horizontalScale);
+    const grid = this.preferences.matchesModifiers('freeGrid', modifiers) ? 0 : this.snapBeats();
+    drag.durationBeats = placementDragDuration(drag.initialDuration + delta, this.placementRoom(drag.position), grid);
+  }
+  private placementAt(event: MouseEvent): ScorePlacement | null {
     if (!this.editable() || this.hitAreaAt(event) || !this.app || !this.model) return null;
     const bounds = this.app.canvas.getBoundingClientRect();
     const { x, y } = canvasPoint(event.clientX, event.clientY, bounds, { width: this.width, height: this.height });
@@ -1181,16 +1216,36 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     return noteDragZone(area, x, altKey);
   }
 
+  private syncRecordingLayer(stage: Container, notes: PixiGraphics): void {
+    const layer = this.recordingLayer;
+    if (this.recordingColumnActive()) {
+      if (layer) return;
+      const container = new pixi.Container();
+      const grid = new pixi.Graphics({ roundPixels: false });
+      const column = new pixi.Sprite(pixi.Texture.WHITE);
+      column.visible = false;
+      stage.addChildAt(container, stage.getChildIndex(notes));
+      container.addChild(grid, column, notes);
+      notes.visible = true;
+      this.recordingLayer = { container, grid, column };
+    } else if (layer) {
+      stage.addChildAt(notes, stage.getChildIndex(layer.container));
+      layer.container.destroy({ children: true });
+      this.recordingLayer = undefined;
+    }
+  }
+
   private drawStatic(preservePitchPosition = false): void {
     this.noteTooltip.set(null); this.timeTooltip.set(null);
     this.placementPreview = null;
     const model = this.model;
     if (!model || !this.app || this.width <= 0 || this.height <= 0) return;
-    const graphics = this.staticGraphics;
+    const notesGraphics = this.staticGraphics;
     const Color = this.colorClass;
-    if (!graphics || !Color) return;
+    if (!notesGraphics || !Color) return;
+    this.syncRecordingLayer(this.app.stage, notesGraphics);
+    let graphics = this.recordingLayer?.grid ?? notesGraphics;
     graphics.clear();
-    const focusedNote = this.hitAreas[this.focusedNoteIndex]?.note;
     this.hitAreas = [];
     this.seekOnsets = [];
     this.hoveredNote = null;
@@ -1384,6 +1439,10 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     line(0.5, 0, 0.5, this.height, '--border-default');
     line(this.width - 0.5, 0, this.width - 0.5, this.height, '--border-default');
 
+    if (graphics !== notesGraphics) {
+      graphics = notesGraphics;
+      graphics.clear();
+    }
     const trackIndexes = new Map(tracks.flatMap((track, index) => (track.trackIds ?? [track.id]).map(id => [id, index] as const)));
     const editable = this.editable();
     const velocityVisible = this.velocityVisible();
@@ -1539,8 +1598,6 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       addHitArea(hitArea, this.hitColumnCount, this.hitAreaBuckets);
     }
 
-    this.focusedNoteIndex = focusedNote ? this.hitAreas.findIndex((area) => area.note.id === focusedNote.id && area.note.part === focusedNote.part && area.note.startBeat === focusedNote.startBeat) : -1;
-    this.describeCanvas(this.hitAreas[this.focusedNoteIndex]?.note);
     this.requestDraw('static');
   }
 
@@ -1601,6 +1658,27 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       hover.alpha = alpha * 0.25;
     }
 
+    const column = this.recordingLayer?.column;
+    if (column) {
+      const beat = this.recordingColumnBeat();
+      column.visible = false;
+      if (beat !== null) {
+        const geometry = this.timeGeometry;
+        const start = Math.max(0, scoreX(beat, geometry));
+        const end = Math.min(this.width, scoreX(beat + 1, geometry));
+        if (end > start) {
+          const playheadBeat = (geometry.startBeat ?? 0) + this.playhead / 100 * Math.max(1, geometry.totalBeats);
+          const progress = Math.max(0, Math.min(1, playheadBeat - beat));
+          column.visible = true;
+          column.x = start;
+          column.width = end - start;
+          column.height = this.scoreHeight;
+          column.tint = this.recordingColumnTint();
+          column.alpha = 0.05 - 0.04 * progress;
+        }
+      }
+    }
+
     const x = (this.playhead / 100 - this.horizontalOffset) * this.width * this.horizontalScale;
     left.visible = x >= 0 && x <= this.width;
     if (!left.visible) {
@@ -1650,16 +1728,16 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       this.noteShape(graphics, bounds.x, bounds.y + bounds.height / 4, bounds.width, bounds.height / 2, 2, area.note, tipOffset, noteShapeMode, area.pitchShifted)
         ?.fill({ color: glow, alpha: 0.4 * glowStrength });
     }
-    const placement = this.placementPreview;
+    const placement = this.placementDrag?.position ?? this.placementPreview;
     if (placement && this.editable()) {
       const drumIndex = placement.trackId ? this.drumRows.findIndex(row => row.trackId === placement.trackId) : -1;
       const rowHeight = drumIndex >= 0 ? this.drumHeight / this.drumRows.length : this.laneHeight;
       const centerY = drumIndex >= 0 ? this.harmonicHeight + (drumIndex + 0.5) * rowHeight
         : (this.pitchMax - placement.midi + 0.5) * rowHeight - this.verticalOffset;
-      const duration = Math.min(this.placementDuration(), (this.editBounds()?.endBeat ?? this.model?.totalBeats ?? 1) - placement.startBeat);
+      const duration = this.placementDrag?.durationBeats ?? Math.min(this.placementDuration(), this.placementRoom(placement));
       graphics.roundRect(this.scoreX(placement.startBeat), centerY - rowHeight * 0.375,
         Math.max(3, this.scoreX(placement.startBeat + duration) - this.scoreX(placement.startBeat)), rowHeight * 0.75, Math.min(3, rowHeight / 2))
-        .fill({ color: accent, alpha: 0.3 }).stroke({ color: accent, alpha: 0.7, width: 1 });
+        .fill({ color: accent, alpha: this.placementDrag ? 0.9 : 0.3 }).stroke({ color: accent, alpha: 0.7, width: 1 });
     }
     const interaction = this.interactionPreview;
     for (const note of interaction.notes) {
@@ -1723,19 +1801,14 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         }
       }
     }
-    const focused = this.hitAreas[this.focusedNoteIndex];
-    if (focused) {
-      graphics.roundRect(focused.x - 1, focused.y - 1, focused.width + 2, focused.height + 2, 3)
-        .stroke({ color: accent, alpha: 0.95, width: 1 });
-    }
   }
 
   private updateStaticCache(staticChanged: boolean): void {
     const sprite = this.staticSprite;
-    const score = this.staticGraphics;
+    const score = this.recordingLayer?.container ?? this.staticGraphics;
     if (!sprite || !score || !this.app) return;
-    if (staticChanged) {
-      // Consecutive scroll, zoom and edit updates can draw the geometry directly.
+    if (staticChanged || this.recordingLayer) {
+      // Draw changed geometry directly and keep the live recording column out of snapshots.
       score.visible = true;
       sprite.visible = false;
       return;

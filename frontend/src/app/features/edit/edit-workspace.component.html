@@ -1,48 +1,33 @@
 <ng-template #inspector>
-  @if (applyError(); as error) { <p class="inspector-copy" role="alert">{{ error }}</p> }
+  <div class="inspector-heading">
+    <h2 id="inspector-title"><span class="edit-mark" aria-hidden="true">{{ isEdited() ? '✎' : '♪' }}</span>{{ selectedPart() | titlecase }} notes</h2>
+    <p class="eyebrow">{{ isEdited() ? 'CUSTOM PHRASE' : 'SEEDED PHRASE' }}</p>
+  </div>
+
+  @if (applyError(); as error) { <p class="inspector-copy inspector-notice" role="alert">{{ error }}</p> }
   @if (phraseMidiWarning(); as warning) {
-    <p class="inspector-copy" role="status">{{ warning.text }}</p>
-    @if (warning.retry) {
-      <button type="button" class="vc-button" (click)="exportPhrase('spare-channels')">Export Phrase with Spare Channels</button>
-    }
+    <div class="inspector-notice">
+      <p class="inspector-copy" role="status">{{ warning.text }}</p>
+      @if (warning.retry) {
+        <button type="button" class="vc-button" (click)="exportPhrase('spare-channels')">Export Phrase with Spare Channels</button>
+      }
+    </div>
   }
-      <div class="inspector-heading">
-        <h2 id="inspector-title"><span class="edit-mark" aria-hidden="true">{{ isEdited() ? '✎' : '♪' }}</span>{{ selectedPart() | titlecase }} notes</h2>
-        <p class="eyebrow">{{ isEdited() ? 'CUSTOM PHRASE' : 'SEEDED PHRASE' }}</p>
-      </div>
 
-      @if (selectedNote(); as note) {
-        <p class="inspector-copy">{{ selectedNoteIds().length }} {{ selectedNoteIds().length === 1 ? 'note' : 'notes' }} selected</p>
-        <p class="selected-note-name">{{ noteName(note.midi) }} <span>NOTE SELECTED</span></p>
-        <label class="field-label" for="note-pitch">Pitch</label>
-        <div class="field-with-value">
-          <input id="note-pitch" type="number" min="0" max="127" step="1" [value]="note.midi" (change)="updateSelected('midi', $event)" />
-          <output>{{ noteName(note.midi) }}</output>
-        </div>
-        <label class="field-label" for="note-start">Start beat</label>
-        <input id="note-start" class="number-input" type="number" [min]="selectedNoteBounds().startBeat + 1" [max]="selectedNoteBounds().endBeat - note.durationBeats + 1" step="0.25" [value]="note.startBeat + 1" (change)="updateSelected('startBeat', $event)" />
-        <label class="field-label" for="note-length">Length in beats</label>
-        <input id="note-length" class="number-input" type="number" min="0.05" [max]="selectedNoteBounds().endBeat - note.startBeat" step="0.25" [value]="note.durationBeats" (change)="updateSelected('durationBeats', $event)" />
-        <label class="field-label" for="note-velocity">Velocity</label>
-        <div class="velocity-control">
-          <input id="note-velocity" type="range" min="1" max="127" step="1" [value]="note.velocity" (change)="updateSelected('velocity', $event)" />
-          <output>{{ note.velocity }}</output>
-        </div>
-        <button type="button" class="vc-button remove-note" (click)="deleteSelected()">Remove selected notes</button>
-      } @else {
-        <p class="inspector-copy">Select a note in the piano roll to edit its properties. Applying saves this phrase as one undo step.</p>
-      }
+  <fieldset>
+    <legend>Phrase source</legend>
+    @if (isEdited()) {
+      <p class="inspector-copy">{{ generationAvailable() ? 'This part includes your saved note edits.' : 'This track uses your saved melody notes.' }}</p>
+      @if (generationAvailable()) { <button type="button" class="vc-button" (click)="restoreGenerated()">Restore generated phrase</button> }
+    } @else {
+      <p class="inspector-copy">{{ generationAvailable() ? 'Following current seed and generation settings' : 'Add melody notes here. Automatic generation is not available yet.' }}</p>
+    }
+  </fieldset>
 
-      @if (isEdited()) {
-        <div class="restore-panel">
-          <p>{{ generationAvailable() ? 'This part includes your saved note edits.' : 'This track uses your saved melody notes.' }}</p>
-          @if (generationAvailable()) { <button type="button" class="vc-button" (click)="restoreGenerated()">Restore generated phrase</button> }
-        </div>
-      } @else {
-        <div class="source-panel"><span class="status-dot"></span> {{ generationAvailable() ? 'Following current seed and generation settings' : 'Add melody notes here. Automatic generation is not available yet.' }}</div>
-      }
-
-  <div class="phrase-tools">
+  <fieldset class="phrase-timing">
+    <legend>Timing</legend>
+    <label class="field-label" for="phrase-grid">Time grid (beats)</label>
+    <vc-select [options]="gridSelectOptions()" id="phrase-grid" [value]="snapBeats()" (valueChange)="setGrid($event)"></vc-select>
     <label class="field-label" for="phrase-timing-grid">Swing and quantize grid</label>
     <vc-select [options]="timingGridOptions" id="phrase-timing-grid" [value]="timingGrid()" [selectDefault]="0.5" (valueChange)="setTimingGrid($event)"></vc-select>
     <div class="phrase-timing-controls">
@@ -59,13 +44,18 @@
         <button type="button" class="vc-button" aria-label="Apply quantize" [disabled]="!canApplyTiming()" (click)="applyTiming('quantize')">Apply</button>
       </div>
     </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Recording</legend>
     <vc-live-recording [notes]="true" [measureBeats]="recordingMeasureBeats()" [startBeat]="phrasePlayheadBeat()" (began)="beginRecording()" (cancelled)="cancelRecording()" [drumTracks]="drumInputTracks()" [preferActionShortcut]="preferActionShortcut" [backingContext]="recordingBackingContext()" [keyboardScale]="keyboardScale()" [keyboardTonic]="keyboardTonic()" [beats]="phraseBeats()" (span)="recordSpan($event)" (cursor)="recordCursor($event)" (noteInput)="previewInput($event)" (heldNotes)="updateHeldNotes($event)" (ended)="finishRecording()" />
     @if (drumInputTracks(); as tracks) {
       <p class="inspector-copy">Play drum tracks in order with 1–0 (top row or numpad), Q–P, A–L, Z–M, or MIDI notes starting at 36.@if (tracks.length > 36) { Hold Shift for tracks 37 and up. }</p>
     }
-    <p class="inspector-copy">Loop recording adds notes on the time grid. Hold keys or MIDI notes for longer notes. Stop before Apply; Cancel discards the draft.</p>
-    <label class="field-label" for="phrase-grid">Time grid (beats)</label>
-    <vc-select [options]="gridSelectOptions()" id="phrase-grid" [value]="snapBeats()" (valueChange)="setGrid($event)"></vc-select>
+  </fieldset>
+
+  <fieldset class="phrase-selection">
+    <legend>Note actions</legend>
     <div class="phrase-actions">
       <button type="button" class="vc-button" vcTooltip="Shortcuts: Settings > Shortcuts" (click)="selectAll()">Select all</button>
       <button type="button" class="vc-button" vcTooltip="Shortcuts: Settings > Shortcuts" (click)="copyNotes()" [disabled]="!selectedNoteIds().length">Copy notes</button>
@@ -77,12 +67,12 @@
       <input id="phrase-transpose" type="number" step="1" [value]="transposeAmount()" (input)="setTranspose($event)" (keydown.enter)="transposeSelected()" (keydown.escape)="transposeOpen.set(false)" />
       <button type="button" class="vc-button" (click)="transposeSelected()" [disabled]="!selectedNoteIds().length">Transpose</button>
     }
-  </div>
-  <details class="phrase-help">
-    <summary>Editing gestures and shortcuts</summary>
-    <p>Apply replaces this beat range globally. Each section keeps its notes outside the range; shorter sections use only the overlap. Local Apply saves to this section only.</p>
-    <p>View and customize editing gestures, playback and keyboard actions in Settings > Shortcuts. Drag note edges to trim; use the time-grid modifier to bypass snapping and keep move drags at the same pitch. Arrow keys focus notes; Enter selects.</p>
-    <p>Harmony snapping uses the global or section scale and transpose for pitch edits and pitch-row highlights. Choose Harmony snapping off for chromatic editing.</p>
-    <p>Choose Pitch glide or Volume glide in the lane menu, then drag across beats to draw. Glides affect every note on the MIDI channel, including held notes. Pitch returns to center and volume returns to 100% outside the drawn curve.</p>
-  </details>
+    @if (selectedNoteIds().length) {
+      <p class="inspector-copy selected-note-count">{{ selectedNoteIds().length }} {{ selectedNoteIds().length === 1 ? 'note' : 'notes' }} selected</p>
+    }
+  </fieldset>
+  @if (section(); as targetSection) {
+    <vc-phrase-harmony [section]="targetSection" [track]="selectedTrack()" [notes]="notes()"
+      [phraseStartBeat]="phraseStartBeat()" [recording]="recordingRunning()" (inferenceOpening)="stopLiveInput()" />
+  }
 </ng-template>

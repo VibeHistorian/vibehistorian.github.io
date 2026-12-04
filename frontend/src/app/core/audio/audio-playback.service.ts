@@ -23,6 +23,7 @@ import { instrumentToneForBank } from './instrument-tone';
 import { LiveTrackVoicing } from './live-track-voicing';
 
 type PlaybackState = 'stopped' | 'playing' | 'paused';
+interface MidiClock { readonly audioTime: number; readonly offsetMs: number; }
 interface ScheduledNote extends VoiceNote { readonly trackId: string; readonly role: ArrangedPart; }
 interface PartBus {
   readonly gain: GainNode;
@@ -33,6 +34,7 @@ interface PartBus {
 export interface RecordingBackingContext { readonly project: CompositionProject; readonly startBeat: number; readonly tempoBpm?: number; readonly captureBeat?: () => number; readonly trackIds: readonly string[]; }
 export interface RecordingBackingSession { readonly ready: Promise<void>; beat(): number; active(): boolean; stop(): void; }
 export interface PlaybackRange { readonly startBeat: number; readonly endBeat: number; }
+export interface HeldAudition { release(): void; cancel(): void; }
 export interface PlaybackPhrasePreview extends PlaybackRange, GlideReplacement {
   readonly trackIds: readonly string[];
   readonly noteRange?: PlaybackRange & { readonly sectionId?: string };
@@ -46,6 +48,9 @@ const MAX_SCHEDULE_AHEAD_SECONDS = 1;
 const LOOKAHEAD_RECOVERY_SECONDS = 5;
 const SCHEDULER_DELAY_MESSAGE = 'Audio scheduling was delayed. Playback is recovering.';
 const MIX_FADE_SECONDS = 0.012;
+const AUDITION_SECONDS = 0.3;
+const AUDITION_START_DELAY = 0.003;
+const HELD_NOTE_SECONDS = 3600;
 
 @Injectable({ providedIn: 'root' })
 export class AudioPlaybackService {
@@ -85,6 +90,7 @@ export class AudioPlaybackService {
   private schedulerWorker?: Worker;
   private clockMode: 'idle' | 'worker' | 'timer' = 'idle';
   private originTime = 0;
+  private midiStartTime = 0;
   private lastScheduleTime = 0;
   private scheduleAheadSeconds = SCHEDULE_AHEAD_SECONDS;
   private lastDelayedTickTime = 0;
@@ -95,6 +101,7 @@ export class AudioPlaybackService {
   private scheduledProject?: CompositionProject;
   private recordingBacking: { range: PlaybackRange; tempoBpm: number; excluded: ReadonlySet<string>; offset: number; previousRange: PlaybackRange | null; previousLoop: boolean; stop(): void } | null = null;
   private phrasePreview: PlaybackPhrasePreview | null = null;
+  private stopPassageAudition?: () => void;
   private previewDrumSlots?: { project: CompositionProject; preview: PlaybackPhrasePreview | null; slots: ReturnType<typeof resolvedDrumSlots> };
   private notes: ScheduledNote[] = [];
   private queuedNotes: ScheduledNote[] = [];
@@ -132,6 +139,7 @@ export class AudioPlaybackService {
       this.midi.selectedOutput();
       this.midi.drumMapping();
       untracked(() => {
+        this.stopPassageAudition?.();
         if (this.midi.selectedOutput()) this.disposeLiveVoicing();
         if (this.state() === 'playing' && !this.midi.selectedOutput() && !this.synth && this.mixProject) {
           const beat = this.currentSongBeat();
@@ -145,6 +153,12 @@ export class AudioPlaybackService {
           this.restartAt(beat);
         }
         else this.stopSources();
+      });
+    });
+    effect(() => {
+      if (!this.midi.recoveryVersion()) return;
+      untracked(() => {
+        if (this.state() === 'playing') this.restartAt(this.currentSongBeat());
       });
     });
     effect(() => {
@@ -205,31 +219,81 @@ export class AudioPlaybackService {
         pan.pan.value = track.mix.panPercent / 100;
         gain.connect(pan); pan.connect(protectedAudioOutput(context));
         const voices = scheduleInstrumentNote(this.synth!, gain, track.mix.program, track.role === 'drums', note.midi, note.velocity,
-          context.currentTime + 0.003, 3600, undefined, tone);
+          context.currentTime + AUDITION_START_DELAY, HELD_NOTE_SECONDS, undefined, tone);
         let remaining = voices.length;
         const disconnect = () => { gain.disconnect(); pan.disconnect(); };
         for (const voice of voices) voice.onEnded(() => { voice.dispose(); if (--remaining === 0) disconnect(); });
         if (!remaining) disconnect();
-        release = () => {
-          const now = context.currentTime;
-          if (voices.some(voice => voice.release)) {
-            for (const voice of voices) voice.release?.(now);
-            return;
-          }
-          gain.gain.setTargetAtTime(0, now, 0.005);
-          for (const voice of voices) { try { voice.stop(now + 0.025); } catch { /* Already ended/disposed; the audition gain still fades to zero. */ } }
-        };
+        release = () => this.releaseAuditionVoices(voices, gain, context.currentTime, false);
       } catch (error) { this.playbackError.set(error instanceof Error ? error.message : 'Live note preview could not start.'); }
     })();
     return () => { if (cancelled) return; cancelled = true; release?.(); };
   }
 
-  async audition(track: CompositionTrack, notes: readonly PhraseNote[], project?: CompositionProject): Promise<void> {
+  audition(track: CompositionTrack, notes: readonly PhraseNote[], project?: CompositionProject): Promise<void> {
+    return this.playAudition(track, notes, project);
+  }
+
+  holdAudition(track: CompositionTrack, notes: readonly Pick<PhraseNote, 'midi' | 'velocity'>[], project: CompositionProject): HeldAudition {
+    let released = false;
+    let cancelled = false;
+    let earliestRelease = 0;
+    let stop: ((immediate: boolean) => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (immediate: boolean) => {
+      clearTimeout(timer);
+      const release = stop;
+      stop = undefined;
+      release?.(immediate);
+    };
+    const releaseAfterMinimum = () => {
+      if (!stop) return;
+      const remaining = earliestRelease - performance.now();
+      if (remaining > 0) timer = setTimeout(() => finish(false), Math.ceil(remaining));
+      else finish(false);
+    };
+    void this.playAudition(track, notes, project, {
+      cancelled: () => cancelled,
+      started: (release, startDelay) => {
+        stop = release;
+        earliestRelease = performance.now() + (AUDITION_SECONDS + startDelay) * 1000;
+        if (released) releaseAfterMinimum();
+      },
+    });
+    return {
+      release: () => {
+        if (released || cancelled) return;
+        released = true;
+        releaseAfterMinimum();
+      },
+      cancel: () => {
+        cancelled = true;
+        finish(true);
+      },
+    };
+  }
+
+  private releaseAuditionVoices(voices: readonly InstrumentVoice[], gain: GainNode, now: number, immediate: boolean): void {
+    if (immediate || !voices.some(voice => voice.release)) gain.gain.setTargetAtTime(0, now, 0.005);
+    for (const voice of voices) {
+      try {
+        if (voice.release) voice.release(now);
+        else voice.stop(now + 0.025);
+      } catch { /* The voice may have already ended. */ }
+    }
+  }
+
+  private async playAudition(track: CompositionTrack, notes: readonly Pick<PhraseNote, 'midi' | 'velocity'>[], project?: CompositionProject, held?: {
+    cancelled(): boolean;
+    started(release: (immediate: boolean) => void, startDelay: number): void;
+  }): Promise<void> {
     if (!notes.length) return;
     try {
       const context = this.getContext();
       if (context.state !== 'running') await context.resume();
+      if (held?.cancelled()) return;
       if (!this.midi.selectedOutput()) await this.prepareInstrument(context);
+      if (held?.cancelled()) return;
       if (this.midi.selectedOutput()) {
         const audible = notes.filter(note => note.velocity > 0);
         if (!audible.length) return;
@@ -237,11 +301,14 @@ export class AudioPlaybackService {
         const midiTrack = withDrumChannelPan(withMasterVolume(track, project?.masterVolumePercent), drumChannelPan(project?.tracks ?? [track]));
         const drumSlots = project && track.role === 'drums'
           ? this.drumSlotsFor(project, track.drumSlotPitch === undefined ? audible.map(note => note.midi) : []) : undefined;
+        const releases: (() => void)[] = [];
         for (const note of audible) {
           if (pitches.has(note.midi)) continue;
           pitches.add(note.midi);
-          this.midi.schedule(midiTrack, note.midi, note.velocity, performance.now() + 3, 0.3, drumSlots);
+          if (held) releases.push(this.midi.hold(midiTrack, note.midi, note.velocity, drumSlots));
+          else this.midi.schedule(midiTrack, note.midi, note.velocity, performance.now() + AUDITION_START_DELAY * 1000, AUDITION_SECONDS, drumSlots);
         }
+        held?.started(() => { for (const release of releases) release(); }, 0);
         return;
       }
       const gain = context.createGain();
@@ -259,7 +326,7 @@ export class AudioPlaybackService {
         pitches.add(note.midi);
         return true;
       }).flatMap(note => scheduleInstrumentNote(this.synth!, gain, track.mix.program, track.role === 'drums',
-        note.midi, note.velocity, context.currentTime + 0.003, 0.3, undefined, tone));
+        note.midi, note.velocity, context.currentTime + AUDITION_START_DELAY, held ? HELD_NOTE_SECONDS : AUDITION_SECONDS, undefined, tone));
       let remaining = voices.length;
       const disconnect = () => { gain.disconnect(); pan.disconnect(); };
       if (!remaining) disconnect();
@@ -269,9 +336,86 @@ export class AudioPlaybackService {
           if (--remaining === 0) disconnect();
         });
       }
+      if (voices.length) held?.started(immediate => this.releaseAuditionVoices(voices, gain, context.currentTime, immediate), AUDITION_START_DELAY);
     } catch (error: unknown) {
       this.playbackError.set(error instanceof Error ? error.message : 'Note preview could not start.');
     }
+  }
+
+  /** Play a pitched draft and its accompaniment on the same instrument, off the song timeline. */
+  auditionPassage(track: CompositionTrack, notes: readonly PhraseNote[], tempoBpm: number,
+    project: CompositionProject, ended: (error?: string) => void): () => void {
+    this.stop();
+    const queue = [...notes].sort((a, b) => a.startBeat - b.startBeat);
+    const voices = new Set<InstrumentVoice>();
+    let timer: ReturnType<typeof setInterval> | undefined;
+    let destination: GainNode | undefined, pan: StereoPannerNode | undefined;
+    let usedMidi = false;
+    const finish = (error?: string) => {
+      if (this.stopPassageAudition !== finish) return;
+      this.stopPassageAudition = undefined;
+      clearInterval(timer);
+      if (usedMidi) this.midi.silence();
+      destination?.disconnect();
+      pan?.disconnect();
+      for (const voice of voices) {
+        try { voice.stop(); } catch { /* The voice has already ended. */ }
+      }
+      ended(error);
+    };
+    const failed = (error: unknown) => finish(error instanceof Error ? error.message : 'Harmony preview could not play.');
+    this.stopPassageAudition = finish;
+    void (async () => {
+      const context = this.getContext();
+      if (context.state !== 'running') await context.resume();
+      if (context.state !== 'running') throw new Error('Audio is interrupted. Try playing the suggestion again.');
+      const output = this.midi.selectedOutput();
+      if (!output) await this.prepareInstrument(context);
+      if (this.stopPassageAudition !== finish) return;
+      usedMidi = !!output;
+      // Always allow the simultaneous chord tones, including for a mono lead patch.
+      const previewTrack = withMasterVolume({ ...track, voiceMode: 'poly' }, project.masterVolumePercent);
+      const tone = instrumentToneForBank(track.instrumentTone, this.engineKind, project.soundbankName);
+      if (!output) {
+        destination = context.createGain();
+        pan = context.createStereoPanner();
+        destination.gain.value = 0.8 * previewTrack.mix.volumePercent / 100;
+        pan.pan.value = previewTrack.mix.panPercent / 100;
+        destination.connect(pan);
+        pan.connect(protectedAudioOutput(context));
+      }
+      const secondsPerBeat = 60 / tempoBpm;
+      const origin = context.currentTime + Math.max(0.015, output ? this.midi.resetDelaySeconds() : 0)
+        - Math.min(0, queue[0]?.startBeat ?? 0) * secondsPerBeat;
+      const end = queue.reduce((latest, note) => Math.max(latest, note.startBeat + note.durationBeats), 0);
+      let next = 0;
+      const tick = () => {
+        try {
+          if (context.state !== 'running') {
+            finish('Audio is interrupted. Try playing the suggestion again.');
+            return;
+          }
+          const now = context.currentTime;
+          const midiOffset = performance.now() - now * 1000;
+          while (next < queue.length && origin + queue[next].startBeat * secondsPerBeat <= now + SCHEDULE_AHEAD_SECONDS) {
+            const note = queue[next++];
+            const start = Math.max(now + 0.003, origin + note.startBeat * secondsPerBeat);
+            const duration = origin + (note.startBeat + note.durationBeats) * secondsPerBeat - start;
+            if (duration <= 0 || note.velocity <= 0) continue;
+            if (output) this.midi.schedule(previewTrack, note.midi, note.velocity, start * 1000 + midiOffset, duration);
+            else for (const voice of scheduleInstrumentNote(this.synth!, destination!, track.mix.program,
+              false, note.midi, note.velocity, start, duration, undefined, tone)) {
+              voices.add(voice);
+              voice.onEnded(() => { voices.delete(voice); voice.dispose(); });
+            }
+          }
+          if (now >= origin + end * secondsPerBeat && !voices.size) finish();
+        } catch (error) { failed(error); }
+      };
+      timer = setInterval(tick, SCHEDULER_INTERVAL_MS);
+      tick();
+    })().catch(failed);
+    return () => finish();
   }
 
   /** Temporary transport loop excluding the edited tracks; never mutates the project. */
@@ -313,6 +457,7 @@ export class AudioPlaybackService {
   }
 
   private async startPlayback(project: CompositionProject, startBeat: number | (() => number) | undefined, resetVolumes: boolean): Promise<void> {
+    this.stopPassageAudition?.();
     const request = ++this.startRequest;
     // Keep the current mix active while preparing the new graph.
     this.pendingTrackVolumes = resetVolumes ? new Map() : undefined;
@@ -340,10 +485,10 @@ export class AudioPlaybackService {
       this.scheduleSignature = this.signature(project, this.notes, this.channelGlides);
       const safeStart = this.safeStartBeat((typeof startBeat === 'function' ? startBeat() : startBeat) ?? this.timelineStart());
       this.position.set(safeStart);
-      this.originTime = context.currentTime - this.absoluteSeconds(safeStart);
+      this.setPlaybackOrigin(context.currentTime, safeStart);
       this.resetQueue(safeStart);
       this.playbackState.set('playing');
-      this.scheduleAhead(() => this.resumeSustainedNotes(safeStart));
+      this.scheduleAhead(clock => this.resumeSustainedNotes(safeStart, clock));
       this.startScheduler();
     } catch (error: unknown) {
       if (request !== this.startRequest) return;
@@ -365,6 +510,7 @@ export class AudioPlaybackService {
   }
 
   stop(): void {
+    this.stopPassageAudition?.();
     this.startRequest++;
     this.pendingTrackVolumes = undefined;
     this.clearScheduler();
@@ -603,26 +749,29 @@ export class AudioPlaybackService {
   }
 
   private startScheduler(): void {
-    if (globalThis.Worker) {
-      const worker = new Worker(new URL('audio-playback-clock.js', document.baseURI));
-      this.schedulerWorker = worker;
-      this.clockMode = 'worker';
-      worker.onmessage = () => {
-        if (this.schedulerWorker !== worker) return;
-        this.tick();
-        if (this.schedulerWorker === worker) worker.postMessage('ack');
-      };
-      worker.onerror = () => {
-        if (this.schedulerWorker !== worker) return;
-        this.pause();
-        this.playbackError.set('The audio clock failed. Press Play to retry.');
-        console.error('Audio clock failed.', this.playbackDiagnostics());
-      };
-      worker.postMessage({ type: 'start', intervalMs: SCHEDULER_INTERVAL_MS });
-      return;
-    }
+    // Cover the time between starting audio and receiving the worker's first tick.
     this.clockMode = 'timer';
     this.scheduler = setInterval(() => this.tick(), SCHEDULER_INTERVAL_MS);
+    if (!globalThis.Worker) return;
+    const worker = new Worker(new URL('audio-playback-clock.js', document.baseURI));
+    this.schedulerWorker = worker;
+    worker.onmessage = () => {
+      if (this.schedulerWorker !== worker) return;
+      if (this.scheduler !== undefined) {
+        clearInterval(this.scheduler);
+        this.scheduler = undefined;
+        this.clockMode = 'worker';
+      }
+      this.tick();
+      if (this.schedulerWorker === worker) worker.postMessage('ack');
+    };
+    worker.onerror = () => {
+      if (this.schedulerWorker !== worker) return;
+      this.pause();
+      this.playbackError.set('The audio clock failed. Press Play to retry.');
+      console.error('Audio clock failed.', this.playbackDiagnostics());
+    };
+    worker.postMessage({ type: 'start', intervalMs: SCHEDULER_INTERVAL_MS });
   }
 
   private prepareMix(project: CompositionProject, context: AudioContext, crossfade = false): void {
@@ -717,7 +866,7 @@ export class AudioPlaybackService {
     ]);
   }
 
-  private resumeSustainedNotes(beat: number, absoluteBeat = beat, missingOnly = false): void {
+  private resumeSustainedNotes(beat: number, clock?: MidiClock, absoluteBeat = beat, missingOnly = false): void {
     const { endBeat } = this.loopBounds();
     for (const note of this.queuedNotes) {
       if (note.role === 'drums' && !note.pitchChanges) continue;
@@ -727,7 +876,7 @@ export class AudioPlaybackService {
       if (note.startBeat < beat && remaining > 0) {
         if (missingOnly && this.scheduledNotes.some(voice => voice.trackId === note.trackId
           && voice.noteId === note.id && voice.startTime <= this.context!.currentTime && voice.endTime > this.context!.currentTime)) continue;
-        this.scheduleNote({ ...note, startBeat: beat, durationBeats: remaining }, absoluteBeat);
+        this.scheduleNote({ ...note, startBeat: beat, durationBeats: remaining }, absoluteBeat, clock);
       }
     }
   }
@@ -788,17 +937,20 @@ export class AudioPlaybackService {
     const beat = absoluteBeat - cycle * length;
     this.resetQueue(beat);
     this.cycle = cycle;
-    this.scheduleAhead(() => this.resumeSustainedNotes(beat, absoluteBeat, true));
+    this.scheduleAhead(clock => this.resumeSustainedNotes(beat, clock, absoluteBeat, true));
   }
 
-  private scheduleAhead(beforeNotes?: () => void): void {
+  private scheduleAhead(beforeNotes?: (clock?: MidiClock) => void): void {
     if (!this.context || !this.master || this.duration() <= 0) return;
     this.lastScheduleTime = this.context.currentTime;
+    const clock = this.midi.selectedOutput()
+      ? { audioTime: this.lastScheduleTime, offsetMs: performance.now() - this.lastScheduleTime * 1000 } : undefined;
+    if (clock) this.midi.flushPending();
     const currentBeat = this.currentAbsoluteBeat();
     const currentSeconds = this.absoluteSeconds(currentBeat);
     const horizonSeconds = currentSeconds + this.scheduleAheadSeconds;
-    this.scheduleGlides(currentSeconds, horizonSeconds);
-    beforeNotes?.();
+    this.scheduleGlides(currentSeconds, horizonSeconds, clock);
+    beforeNotes?.(clock);
     const { startBeat, endBeat } = this.loopBounds();
     const cycleBeats = endBeat - startBeat;
     let scheduled = 0;
@@ -815,12 +967,12 @@ export class AudioPlaybackService {
       scheduled++;
       if (absoluteStartBeat < currentBeat - 0.04) continue;
       this.scheduleNote(this.loopEnabled()
-        ? { ...note, durationBeats: Math.min(note.durationBeats, endBeat - note.startBeat) } : note, absoluteStartBeat);
+        ? { ...note, durationBeats: Math.min(note.durationBeats, endBeat - note.startBeat) } : note, absoluteStartBeat, clock);
     }
   }
 
   /** Schedule controllers independently of note onsets, including silent gaps and loop wraps. */
-  private scheduleGlides(current: number, horizon: number): void {
+  private scheduleGlides(current: number, horizon: number, clock?: MidiClock): void {
     if (!this.context || !this.channelGlides.size) return;
     const tempo = this.tempoMap;
     const secondsAt = (beat: number) => beatToSeconds(tempo, beat);
@@ -829,8 +981,6 @@ export class AudioPlaybackService {
     const loopStart = secondsAt(startBeat), loopEnd = secondsAt(endBeat), length = loopEnd - loopStart;
     const loop = this.loopEnabled() && length > 0;
     if (!loop) horizon = Math.min(horizon, secondsAt(this.duration()));
-    const midiOutput = this.midi.selectedOutput();
-    const midiOffset = performance.now() - this.context.currentTime * 1000;
     let from = Math.max(current, this.glidesScheduledTo ?? current);
     let cycle = loop ? Math.max(0, Math.floor((from - loopStart) / length)) : 0;
     while (from < horizon) {
@@ -845,9 +995,9 @@ export class AudioPlaybackService {
         for (const lane of GLIDE_LANES) {
           const segments = curves[lane];
           if (!segments.length) continue;
-          if (midiOutput) {
+          if (clock) {
             midiGlideEvents(lane, segments, start, end, secondsAt, beatAt, (time, value) =>
-              this.midi.scheduleGlide(channel, lane, value, midiOffset + (time + offset) * 1000));
+              this.midi.scheduleGlide(channel, lane, value, clock.offsetMs + (time + offset) * 1000));
           } else {
             const param = lane === 'pitch' ? audio?.pitch?.offset : audio?.volume?.gain;
             if (param) scheduleGlideParam(param, lane, segments, start, end, tempo, offset);
@@ -859,21 +1009,21 @@ export class AudioPlaybackService {
     this.glidesScheduledTo = from;
   }
 
-  private scheduleNote(note: ScheduledNote, absoluteBeat: number): void {
+  private scheduleNote(note: ScheduledNote, absoluteBeat: number, clock?: MidiClock): void {
     if (!this.context) return;
     const context = this.context;
     const bus = this.buses.get(note.trackId);
     if (!bus) return;
     const external = this.midi.selectedOutput();
     if (external && note.velocity <= 0) return;
-    const startTime = Math.max(context.currentTime + 0.003, this.originTime + this.absoluteSeconds(absoluteBeat));
+    const startTime = Math.max((clock?.audioTime ?? context.currentTime) + 0.003, this.originTime + this.absoluteSeconds(absoluteBeat));
     const duration = Math.max(note.pitchChanges ? 0 : 0.035, this.absoluteSeconds(absoluteBeat + note.durationBeats) - this.absoluteSeconds(absoluteBeat));
     if (external) {
       const project = this.mixProject;
       const track = this.audibleMidiTracks.get(note.trackId);
       if (track && project) {
-        this.midi.schedule(this.midiTrack(track), note.midi, note.velocity,
-          performance.now() + (startTime - context.currentTime) * 1000, duration,
+        const offsetMs = clock?.offsetMs ?? performance.now() - context.currentTime * 1000;
+        this.midi.schedule(this.midiTrack(track), note.midi, note.velocity, offsetMs + startTime * 1000, duration,
           track.role === 'drums' ? this.drumSlotsFor(project) : undefined);
         this.scheduledNotes.push({ trackId: note.trackId, noteId: note.id, startTime, endTime: startTime + duration });
       }
@@ -928,7 +1078,7 @@ export class AudioPlaybackService {
 
   private currentAbsoluteBeat(): number {
     if (!this.context) return 0;
-    const seconds = this.context.currentTime - this.originTime;
+    const seconds = Math.max(this.context.currentTime, this.midiStartTime) - this.originTime;
     const { startBeat, endBeat } = this.loopBounds();
     const endSeconds = beatToSeconds(this.tempoMap, endBeat);
     if (!this.loopEnabled() || seconds < endSeconds) return secondsToBeat(this.tempoMap, seconds);
@@ -995,11 +1145,17 @@ export class AudioPlaybackService {
     const now = this.context.currentTime;
     this.stopSources();
     this.prepareMix(this.mixProject, this.context, true);
-    this.originTime = now - this.absoluteSeconds(beat);
+    this.setPlaybackOrigin(now, beat);
     if (this.recordingBacking) this.recordingBacking.offset = elapsed - (beat - this.recordingBacking.range.startBeat);
     this.position.set(beat);
     this.resetQueue(beat);
-    this.scheduleAhead(() => this.resumeSustainedNotes(beat));
+    this.scheduleAhead(clock => this.resumeSustainedNotes(beat, clock));
+  }
+
+  private setPlaybackOrigin(now: number, beat: number): void {
+    // Keep the new schedule spaced in time while the previous MIDI queue drains.
+    this.midiStartTime = this.midi.selectedOutput() ? this.context!.currentTime + this.midi.resetDelaySeconds() : 0;
+    this.originTime = Math.max(now, this.midiStartTime) - this.absoluteSeconds(beat);
   }
 
   private clearScheduler(): void {
