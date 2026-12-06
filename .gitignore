@@ -10,6 +10,7 @@ __work_history/
 *.iml
 *.log
 *.png
+!frontend/public/images/preview.png
 *.sf2
 *.sf3
 *.mid

@@ -14,6 +14,13 @@ Frontend (from frontend/)
 Desktop (from repository root, after installing frontend dependencies)
   wails dev
   wails build -f             production app in build/bin
+  pwsh -File ./build-portable.ps1
+                             Windows amd64 portable ZIP in build/bin
+
+Extract the portable ZIP to a writable folder and keep portable.flag beside the
+executable. The first launch creates settings/defaults, projects, and webview
+there. The webview directory holds the portable profile. WebView2 Runtime is
+required on Windows.
 
 Always run the frozen install after pulling dependency/patch changes.
 The pnpm workspace applies required library patches; see frontend/patches/.

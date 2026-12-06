@@ -6,9 +6,16 @@ import type { SectionVariations, VariationPolicy, VariationGenerationOptions } f
 import { DEFAULT_VARIATION_POLICY, planSectionVariations } from '../music/arrangement-variations';
 import type { SectionTypeChanceSettings } from './section-type-chances';
 import { generateContextualPresence } from '../music/arrangement-intent';
+import { arrangementTexture } from '../music/arrangement-texture';
 import { JavaRandom } from '../music/java-random';
+import { sectionGenerationHarmony } from '../music/project-harmony';
 
-export interface VariationScope { readonly sectionId?: string; readonly role?: ArrangedPart; readonly trackId?: string; }
+export interface VariationScope {
+  readonly sectionId?: string;
+  readonly sectionIds?: readonly string[];
+  readonly role?: ArrangedPart;
+  readonly trackId?: string;
+}
 export type VariationDraft = Readonly<Record<string, SectionVariations | undefined>>;
 export type VariationPresenceDraft = Readonly<Record<string, Readonly<Record<string, boolean>>>>;
 export interface VariationDraftOptions {
@@ -19,7 +26,8 @@ export interface VariationDraftOptions {
 /** Presence is staged separately, with its own stream, before planning against the candidate. */
 export function rerollVariationPresence(project: CompositionProject, chances: SectionTypeChanceSettings, seed: bigint): VariationPresenceDraft {
   const random = new JavaRandom(BigInt.asIntN(64, seed ^ 0x5650524553454en));
-  const presence = generateContextualPresence(project.tracks, project.arrangement, chances, () => random.nextDouble());
+  const presence = generateContextualPresence(project.tracks, project.arrangement, chances, () => random.nextDouble(), undefined,
+    arrangementTexture(project));
   return Object.fromEntries(project.arrangement.map((section, index) => [section.id, presence[index]]));
 }
 
@@ -30,7 +38,7 @@ export function projectWithVariationPresence(project: CompositionProject, presen
 export const variationScopeTracks = (project: CompositionProject, scope: VariationScope): readonly CompositionTrack[] => project.tracks
   .filter(track => (!scope.trackId || track.id === scope.trackId) && (!scope.role || track.role === scope.role));
 export const variationScopeSections = (project: CompositionProject, scope: VariationScope): readonly ArrangementSection[] => project.arrangement
-  .filter(section => !scope.sectionId || section.id === scope.sectionId);
+  .filter(section => scope.sectionIds ? scope.sectionIds.includes(section.id) : !scope.sectionId || section.id === scope.sectionId);
 
 export function initialVariationDraft(project: CompositionProject, scope: VariationScope): VariationDraft {
   return Object.fromEntries(variationScopeSections(project, scope).map(section => [section.id,
@@ -48,7 +56,8 @@ export function rerollVariationDraft(project: CompositionProject, scope: Variati
     const retainedIds = new Set(others.map(choice => choice.trackId));
     const available = Math.max(0, selectedPolicy.maxChanges - others.length);
     const planned = planSectionVariations(tracks.filter(track => !retainedIds.has(track.id)), project.arrangement, project.arrangement.indexOf(section), seed,
-      { ...selectedPolicy, maxChanges: available }, { allTracks: project.tracks, retainedChoices: others, melodyGlobal: project.melodyGlobal, generation });
+      { ...selectedPolicy, maxChanges: available }, { allTracks: project.tracks, retainedChoices: others, melodyGlobal: project.melodyGlobal, generation,
+        sectionHarmony: section => sectionGenerationHarmony(project, section, 'chords') });
     return [section.id, { ...planned, policy: { ...selectedPolicy }, choices: [...others, ...planned.choices] }];
   }));
 }

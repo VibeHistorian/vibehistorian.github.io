@@ -1,4 +1,5 @@
 import { TooltipDirective } from '../../shared/tooltip.directive';
+import { MIDI_DRAG_AVAILABLE, MidiDragTileComponent } from '../../shared/midi-drag-tile.component';
 import { LiveRecordingService } from '../../core/audio/live-recording.service';
 import { ProjectTabsComponent } from '../project-tabs/project-tabs.component';
 import { drumSelectionSlot, projectDrumPitches, resolvedDrumSlots } from '../../core/project/project-drum-kit';
@@ -92,25 +93,30 @@ const ROLE_NAMES: Readonly<Record<ArrangedPart, string>> = {
 
 @Component({
   selector: 'vc-workspace-canvas',
-  imports: [TooltipDirective, ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent, CdkScrollable],
+  imports: [TooltipDirective, MidiDragTileComponent, ProjectTabsComponent, MenuSelectComponent, ContextMenuComponent, NgTemplateOutlet, SectionContextEditorComponent, ArrangementOverviewComponent, PartSettingsEditorComponent, PartScopeActionsComponent, EditWorkspaceComponent, ScoreCanvasComponent, ScoreChordLabelsDirective, CompactKnobComponent, CompactToggleComponent, MixButtonsComponent, SelectComponent, TrackGenerationPolicyComponent, CdkScrollable],
   changeDetection: ChangeDetectionStrategy.OnPush,
   host: { '(window:resize)': 'updatePartSettingsLayout()' },
   templateUrl: './workspace-canvas.component.html',
   styleUrl: './workspace-canvas.component.css',
 })
 export class WorkspaceCanvasComponent {
+  protected readonly midiDragAvailable = inject(MIDI_DRAG_AVAILABLE);
   private readonly contextOverlay = inject(Overlay);
-  trackContextItems(track: CompositionTrack): readonly ContextMenuItem[] {
+  readonly trackMenus = computed(() => {
+    const tracks = this.projectTracks();
+    return new Map(tracks.map(track => [track.id, this.trackContextItems(track, tracks.length)]));
+  });
+  private trackContextItems(track: CompositionTrack, trackCount: number): readonly ContextMenuItem[] {
     const disabled = this.editing();
     const items: ContextMenuItem[] = [
       { id: 'edit-notes', label: 'Edit notes', disabled },
-      { id: 'duplicate', label: 'Duplicate', disabled: disabled || this.project().tracks.length >= 64,
+      { id: 'duplicate', label: 'Duplicate', disabled: disabled || trackCount >= 64,
         children: [{ id: 'empty', label: 'Global (empty)' }, { id: 'events', label: 'Global + Events' }] },
     ];
     if (hasManualPhrase(track) && this.generationAvailable[track.role]) {
       items.push({ id: 'restore-generated', label: 'Restore generated', disabled });
     }
-    if (this.canRemoveTrack(track.id)) items.push({ id: 'remove', label: 'Remove', disabled });
+    if (trackCount > 1) items.push({ id: 'remove', label: 'Remove', disabled });
     return items;
   }
   trackContextAction(trackId: string, action: ContextMenuAction): void {
@@ -135,7 +141,8 @@ export class WorkspaceCanvasComponent {
   }
   openArrangementVariations(all = false): void {
     const target = this.settingsTarget();
-    const scope: VariationScope = all || !('sectionId' in target) ? {} : {
+    const scope: VariationScope = all || !('sectionId' in target) ? {} : target.kind === 'section' && target.sectionIds
+      ? { sectionIds: target.sectionIds } : {
       sectionId: target.sectionId, ...('role' in target ? { role: target.role } : {}),
       ...('trackId' in target ? { trackId: target.trackId } : {}),
     };
@@ -150,14 +157,15 @@ export class WorkspaceCanvasComponent {
   refreshQuickPresets(event?: MouseEvent): void {
     this.invertQuickPresetReplace = event?.shiftKey === true;
   }
-  presetContextItems(role: ArrangedPart | 'all'): readonly ContextMenuItem[] {
+  private presetContextItems(role: ArrangedPart | 'all'): readonly ContextMenuItem[] {
     const items = (presets: readonly TrackPreset[], source: string) => presets.filter(preset => preset.role === role)
       .map(preset => ({ id: `${source}:${preset.name}`, label: `${preset.name} (${preset.tracks.length})`, disabled: this.editing() }));
     const user = items(this.trackPresetStorage.library() ?? [], 'user');
     return [{ id: 'factory', label: 'Factory', children: items([...BUILTIN_TRACK_PRESETS, ...BUILTIN_MULTI_ROLE_PRESETS], 'factory') },
       ...(user.length ? [{ id: 'user', label: 'User', children: user }] : [])];
   }
-  readonly rolePresetItems = computed(() => Object.fromEntries(ARRANGED_PARTS.map(role => [role, this.presetContextItems(role)])));
+  readonly rolePresetItems = computed(() => Object.fromEntries(
+    ([...ARRANGED_PARTS, 'all'] as const).map(role => [role, this.presetContextItems(role)])));
 
   private findQuickPreset(role: ArrangedPart | 'all', presetId: string): TrackPreset | undefined {
     const factory = presetId.startsWith('factory:');
@@ -183,7 +191,7 @@ export class WorkspaceCanvasComponent {
   }
   readonly allRoleExpanded = signal(false);
   readonly allRoleMessage = signal('');
-  readonly allTrackIds = computed(() => this.project().tracks.map(track => track.id));
+  readonly allTrackIds = computed(() => this.projectTracks().map(track => track.id));
   readonly canRerollAll = computed(() => this.project().tracks.some(track => !track.rerollLocked));
   rerollAll(instrumentsOnly = false, overrideRoleToggles = false): void {
     if (this.editing()) return;
@@ -325,7 +333,12 @@ export class WorkspaceCanvasComponent {
     )) as Record<ArrangedPart, number>;
   });
 
-  policyFor(role: ArrangedPart) { return { ...DEFAULT_TRACK_POLICIES[role], ...this.project().trackGenerationPolicies?.[role] }; }
+  private readonly trackGenerationPolicies = computed(() => this.project().trackGenerationPolicies);
+  readonly rolePolicies = computed(() => {
+    const policies = this.trackGenerationPolicies();
+    return Object.fromEntries(ARRANGED_PARTS.map(role =>
+      [role, { ...DEFAULT_TRACK_POLICIES[role], ...policies?.[role] }]));
+  });
   instrumentPolicyFor(role: ArrangedPart) { return this.project().instrumentGenerationPolicies?.[role] ?? DEFAULT_INSTRUMENT_POLICIES[role]; }
   updateInstrumentPolicy(role: ArrangedPart, patch: Partial<InstrumentGenerationPolicy>): void {
     if (this.editing()) return;
@@ -695,10 +708,18 @@ export class WorkspaceCanvasComponent {
       return { ...slot, left: start - left, width: end - start, endX: end - left, sectionEnd: index === section.slots.length - 1 };
     }) };
   }));
-  readonly tracks = computed<TrackRow[]>(() => this.project().tracks.map((track) => ({
+  private readonly projectTracks = computed(() => this.project().tracks);
+  readonly tracks = computed<TrackRow[]>(() => this.projectTracks().map((track) => ({
     ...track,
     color: track.role,
   })));
+  readonly tracksByRole = computed(() => {
+    const tracks: Record<ArrangedPart, TrackRow[]> = { melody: [], bass: [], chords: [], arpeggio: [], drums: [] };
+    for (const track of this.tracks()) tracks[track.role].push(track);
+    return tracks;
+  });
+  readonly trackIdsByRole = computed(() => Object.fromEntries(ARRANGED_PARTS.map(role =>
+    [role, this.tracksByRole()[role].map(track => track.id)])));
   readonly arrangedTracks = computed(() => tracksInRoleOrder(this.tracks()));
   private readonly scoreVisibleTrackIds = computed(() => {
     const tracks = this.project().tracks;
@@ -815,6 +836,17 @@ export class WorkspaceCanvasComponent {
     const target = this.settingsTarget();
     return target.kind === 'section' ? this.project().arrangement.find((section) => section.id === target.sectionId) ?? null : null;
   });
+  readonly bulkSectionIds = computed(() => {
+    const target = this.settingsTarget();
+    if (target.kind === 'arrangement') return this.project().arrangement.map(section => section.id);
+    return target.kind === 'section' ? target.sectionIds : undefined;
+  });
+  readonly sectionRangeTitle = computed(() => {
+    const target = this.settingsTarget();
+    if (target.kind !== 'section' || !target.sectionIds) return null;
+    const first = this.project().arrangement.findIndex(section => section.id === target.sectionIds![0]) + 1;
+    return `Sections #${first}-${first + target.sectionIds.length - 1}`;
+  });
   readonly selectedSectionIndex = computed(() => this.project().arrangement.findIndex((section) => section.id === this.selectedSectionId()));
   readonly sectionChordDegrees = computed(() => {
     const section = this.selectedSection();
@@ -865,7 +897,7 @@ export class WorkspaceCanvasComponent {
     }
     return result;
   });
-  tracksFor(role: ArrangedPart): TrackRow[] { return this.tracks().filter((track) => track.role === role); }
+  private tracksFor(role: ArrangedPart): readonly TrackRow[] { return this.tracksByRole()[role]; }
 
   isGroupCollapsed(role: ArrangedPart): boolean { return this.collapsedGroups().has(role); }
 
@@ -1222,10 +1254,6 @@ export class WorkspaceCanvasComponent {
     if (!track) return;
     this.projects.updateTrack(trackId, { mix: { [setting]: !track.mix[setting] } });
     this.playback.updateMix(this.project());
-  }
-
-  roleTrackIds(role: ArrangedPart): string[] {
-    return this.tracksFor(role).map(track => track.id);
   }
 
   soloSelection(event: MouseEvent, trackIds: readonly string[]): void {

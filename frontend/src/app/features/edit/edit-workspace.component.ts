@@ -36,6 +36,7 @@ import { MAX_MIDI_IMPORT_BYTES } from '../../core/music/midi-import-limits';
 import { exportPhraseMidi, type MidiExportResult } from '../../core/music/midi-export';
 import type { MidiExportRouting } from '../../core/music/midi-export-routing';
 import { downloadProjectFile } from '../../core/project/download-file';
+import { dragMidiFile } from '../../core/wails/wails-api';
 import { exportFilename, safeExportName } from '../../core/project/export-filename';
 import { includeNoteBounds, sectionPhraseBounds } from '../../core/music/phrase-bounds';
 import { sectionChordDurations, sectionDurationBeats, sectionProject, sectionTranspose } from '../../core/music/section-context';
@@ -255,15 +256,20 @@ export class EditWorkspaceComponent {
       this.midi.drumMapping(), this.preferences.midiPpq(), slots, routing) };
   }
 
-  exportPhrase(routing: MidiExportRouting = 'project'): void {
+  async exportPhrase(routing: MidiExportRouting = 'project', drag = false): Promise<void> {
     this.phraseMidiWarning.set(null);
     try {
       const { bytes, name, warning } = this.phraseExport(routing);
-      downloadProjectFile(new Blob([bytes], { type: 'audio/midi' }), name, 'mid');
+      if (drag) {
+        if (!await dragMidiFile(name, bytes)) return;
+      } else {
+        downloadProjectFile(new Blob([bytes], { type: 'audio/midi' }), name, 'mid');
+      }
       this.applyError.set(null);
       if (warning) this.phraseMidiWarning.set({ text: warning, retry: routing === 'project' });
     } catch (error) {
-      this.applyError.set(error instanceof Error ? `Could not export phrase: ${error.message}` : 'Could not export phrase.');
+      const action = drag ? 'drag' : 'export';
+      this.applyError.set(`Could not ${action} phrase${error ? `: ${error instanceof Error ? error.message : String(error)}` : '.'}`);
     }
   }
 
@@ -487,8 +493,7 @@ export class EditWorkspaceComponent {
   private readonly history = new PhraseEditHistory<PhraseDraftNote>();
   readonly canUndo = computed(() => { this.historyRevision(); return this.history.canUndo; });
   readonly canRedo = computed(() => { this.historyRevision(); return this.history.canRedo; });
-  private lastDuration = 0.5;
-  get placementDuration(): number { return this.lastDuration; }
+  readonly placementDuration = signal(0.5);
   readonly phraseBeats = computed(() => {
     const project = this.projects.projectWithoutVolumeChanges();
     const section = project.arrangement.find(section => section.id === this.sectionId());
@@ -742,7 +747,7 @@ export class EditWorkspaceComponent {
           durationBeats: updated.durationBeats, velocity: updated.velocity } : note;
       }));
     }
-    if (notes.length === 1) this.lastDuration = notes[0].durationBeats;
+    if (notes.length === 1) this.placementDuration.set(notes[0].durationBeats);
     this.markManual(notes.map(note => this.notes().find(existing => existing.id === note.id)?.trackId ?? this.selectedTrack().id));
     this.record();
   }
@@ -795,7 +800,7 @@ export class EditWorkspaceComponent {
     const bounds = this.editBounds();
     if (this.notes().filter(note => note.trackId === track.id).length >= 2048 || position.startBeat < bounds.startBeat || position.startBeat >= bounds.endBeat) return;
     return { trackId: track.id, midi: this.snapPitch(position.midi), startBeat: position.startBeat,
-      durationBeats: Math.min(position.durationBeats ?? this.lastDuration, bounds.endBeat - position.startBeat), velocity: position.velocity ?? 90 };
+      durationBeats: Math.min(position.durationBeats ?? this.placementDuration(), bounds.endBeat - position.startBeat), velocity: position.velocity ?? 90 };
   }
 
   addNoteAt(position: NotePlacement): void {

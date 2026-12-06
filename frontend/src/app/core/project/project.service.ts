@@ -22,6 +22,8 @@ import { decodePhraseGlideEdits } from './project-glide-decoder';
 import { validTrackVoicing, type TrackVoicing } from '../music/track-voicing';
 import { decodeProject, isProject, validateMelodyGrids } from './project-codec';
 import { formatProjectJson } from './project-json';
+import { exportFilename } from './export-filename';
+import { savePortableProjectFile } from '../wails/wails-api';
 import { encodeProjectStorage } from './project-storage';
 import { MAX_LOCAL_PHRASE_END_BEAT, MAX_SECTION_MEASURES, MAX_TRACK_NAME_LENGTH } from './project-limits';
 import { ProjectPersistence } from './project-persistence';
@@ -54,13 +56,14 @@ import { DRUM_HIT_MULTIPLIERS, multiplyDrumHits } from '../music/drum-hit-multip
 import { chooseMelodyTargets, forceMelodyOutline } from '../music/melody-targets';
 import { decodeMelodyGlobal } from '../music/melody-global-settings';
 import { decodeHarmonySettings, DEFAULT_HARMONY_SETTINGS, type HarmonySettings } from '../music/harmony-voicing';
-import { generateHarmony } from '../music/contextual-harmony';
+import { generateHarmony, type ProgressionRoots } from '../music/contextual-harmony';
+import { progressionRerollDurations, rollProgression, rollProgressionChoices } from './project-progression-reroll';
 import { contextualRange } from '../music/contextual-randomizer';
 import { DEFAULT_MELODY_GLOBAL } from '../music/melody-global-settings';
 import { DEFAULT_TRACK_POLICIES, chooseMelodyPattern, decodeTrackGenerationPolicy, rerollRoleSettings } from '../music/track-generation';
 import { DEFAULT_INSTRUMENT_POLICIES, decodeInstrumentPolicy, rerollInstruments } from '../music/instrument-generation';
 import { sameBeatDuration, sectionDegrees, sectionDurationBeats, sectionProject, sectionValuesEqual, validSectionHarmony } from '../music/section-context';
-import type { SectionHarmonyState } from '../music/section-harmony-slots';
+import type { HarmonySlot, SectionHarmonyState } from '../music/section-harmony-slots';
 import { baseGenerationHarmony } from '../music/project-harmony';
 import { layOutTrackPhrase, phraseForTrack, resolvedTrackPhrase } from '../music/phrase';
 
@@ -72,10 +75,12 @@ interface ProjectTab {
   readonly past: readonly CompositionProject[];
   readonly future: readonly CompositionProject[];
   readonly automaticSeed: boolean;
+  readonly portableSaved?: true;
 }
 interface SessionRecovery {
   readonly tabId: string;
   readonly automaticSeed: boolean;
+  readonly portableSaved?: true;
   readonly projectSettingsVersion?: number;
   readonly workspaceRevision: string | null;
   readonly pendingWorkspaceRevisions?: readonly string[];
@@ -152,6 +157,7 @@ export class ProjectService {
   });
 
   private readonly tabs = signal<readonly ProjectTab[]>([]);
+  private readonly portableSaves = new Map<string, Promise<boolean>>();
   readonly activeProjectTabId = signal('');
   readonly projectActivation = signal(0);
   readonly openProjects = computed(() => this.tabs().map(tab => ({ id: tab.id,
@@ -201,7 +207,8 @@ export class ProjectService {
           if (!project) continue;
           const past = restoreHistory(tab.past, decode), future = restoreHistory(tab.future, decode);
           if (past.damaged || future.damaged) shortenedHistories++;
-          restored.push({ id: tab.id, project, past: past.stack, future: future.stack, automaticSeed: tab.automaticSeed === true });
+          restored.push({ id: tab.id, project, past: past.stack, future: future.stack, automaticSeed: tab.automaticSeed === true,
+            portableSaved: tab.portableSaved === true ? true : undefined });
           ids.add(tab.id);
         }
         active = typeof data.activeId === 'string' ? data.activeId : '';
@@ -219,7 +226,7 @@ export class ProjectService {
       const recovered: ProjectTab = { id: recovery.tabId, project: this.state(),
         past: restoreHistory(recovery.pastSnapshotKeys, lookup).stack,
         future: restoreHistory(recovery.futureSnapshotKeys, lookup).stack,
-        automaticSeed: recovery.automaticSeed };
+        automaticSeed: recovery.automaticSeed, portableSaved: recovery.portableSaved };
       const index = restored.findIndex(tab => tab.id === recovery.tabId);
       if (index < 0) restored.push(recovered);
       else restored[index] = recovered;
@@ -284,6 +291,7 @@ export class ProjectService {
   removeProjectTab(id: string): void {
     const index = this.tabs().findIndex(tab => tab.id === id);
     if (index < 0) return;
+    this.portableSaves.delete(id);
     const remaining = this.tabs().filter(tab => tab.id !== id);
     if (!remaining.length) remaining.push({ id: globalThis.crypto.randomUUID(),
       project: this.createDefaultProject(), past: [], future: [], automaticSeed: BigInt(DEFAULT_PROJECT.seed) === 0n });
@@ -297,13 +305,36 @@ export class ProjectService {
   }
 
   renameProjectTab(id: string, value: string): void {
-    const name = value.trim() || 'Untitled vibe';
-    if (id === this.activeProjectTabId()) { this.updateSettings({ name }); return; }
+    const name = value.trim() || DEFAULT_PROJECT.name;
     const tab = this.tabs().find(tab => tab.id === id);
     if (!tab || tab.project.name === name) return;
-    this.tabs.update(tabs => tabs.map(item => item.id === id ? { ...item,
-      project: { ...item.project, name }, past: [...item.past, item.project].slice(-MAX_HISTORY), future: [] } : item));
-    this.persist();
+    if (id === this.activeProjectTabId()) {
+      this.updateSettings({ name });
+    } else {
+      this.tabs.update(tabs => tabs.map(item => item.id === id ? { ...item,
+        project: { ...item.project, name }, past: [...item.past, item.project].slice(-MAX_HISTORY), future: [] } : item));
+      this.persist();
+    }
+    const renamed = this.projectForTab(id);
+    if (tab.project.name === DEFAULT_PROJECT.name && name !== DEFAULT_PROJECT.name && renamed?.name === name
+        && !tab.portableSaved && !this.portableSaves.has(id)) {
+      this.saveFirstPortableExport(id, renamed);
+    }
+  }
+
+  private saveFirstPortableExport(id: string, project: CompositionProject): void {
+    const write = savePortableProjectFile(project.name, exportFilename(project, this.uiPreferences.exportNameFields()),
+      () => formatProjectJson(project));
+    if (!write) return;
+    this.portableSaves.set(id, write);
+    void write.then(saved => {
+      if (!saved || this.portableSaves.get(id) !== write) return;
+      this.tabs.update(tabs => tabs.map(tab => tab.id === id ? { ...tab, portableSaved: true } : tab));
+      this.persist();
+      this.persistence.flush();
+    }).catch(error => console.warn('Could not save the initial portable project export.', error)).finally(() => {
+      if (this.portableSaves.get(id) === write) this.portableSaves.delete(id);
+    });
   }
 
   goToHistory(index: number): void {
@@ -367,8 +398,14 @@ export class ProjectService {
   }
 
   editAllSectionMusic(change: (section: ArrangementSection) => ArrangementSection): PartWorkflowResult {
+    return this.editSectionMusic(change);
+  }
+
+  editSectionMusic(change: (section: ArrangementSection) => ArrangementSection, sectionIds?: readonly string[]): PartWorkflowResult {
     const current = this.state();
-    const next = { ...current, arrangement: current.arrangement.map(change) };
+    if (sectionIds?.some(id => !current.arrangement.some(section => section.id === id))) return 'invalid';
+    const next = { ...current, arrangement: current.arrangement.map(section =>
+      !sectionIds || sectionIds.includes(section.id) ? change(section) : section) };
     if (!isProject(next, DEFAULT_SECTION_TYPE_CHANCES, Math.random)) return 'invalid';
     if (JSON.stringify(current) === JSON.stringify(next)) return 'unchanged';
     return this.commit(this.followMode(current, next));
@@ -946,6 +983,7 @@ export class ProjectService {
     const deferVariations = composeKit || groups.length > 0;
     if (next.randomizeArrangementOnCompose) {
       // Plan after track preparation; orchestration and variations own independent streams.
+      next = arrangementCommands.randomizeArrangementBeatDuration(next, BigInt(next.seed));
       const random = new JavaRandom(BigInt(next.seed));
       if (next.arrangementManual) {
         next = arrangementCommands.randomizeArrangementPresence(next, undefined,
@@ -954,7 +992,6 @@ export class ProjectService {
           BigInt(next.seed), undefined, next.arrangementVariationPolicy ?? DEFAULT_VARIATION_POLICY, behavior.variationRerolls)!;
       } else next = arrangementCommands.randomizeArrangement(next, behavior.sectionTypeChances, BigInt(next.seed),
         !deferVariations && behavior.generateArrangementVariations, behavior.variationRerolls);
-      next = arrangementCommands.randomizeArrangementBeatDuration(next, BigInt(next.seed));
     }
     if (composeKit) {
       const candidate = this.buildRoleReroll(next, 'drums');
@@ -1213,7 +1250,8 @@ export class ProjectService {
       const replace = destination === 'replace' || (destination === 'preference' && this.uiPreferences.replaceCurrentProjectTab());
       const tab: ProjectTab = { id: replace
         ? this.activeProjectTabId() : globalThis.crypto.randomUUID(), project, past: [], future: [], automaticSeed: BigInt(project.seed) === 0n };
-      if (!replace) this.tabs.update(tabs => [...tabs, tab]);
+      if (replace) this.portableSaves.delete(tab.id);
+      this.tabs.update(tabs => replace ? tabs.map(item => item.id === tab.id ? tab : item) : [...tabs, tab]);
       this.activateTab(tab);
       return true;
     } catch (error) {
@@ -1831,21 +1869,48 @@ export class ProjectService {
     return this.commit({ ...current, progression: [...progression], progressionChords: custom });
   }
 
-  generateProgression(sectionId?: string, allSections = false, useProjectSeed = false): void {
+  generateProgression(sectionId?: string, sectionScope: boolean | readonly string[] = false, useProjectSeed = false): void {
     const project = this.state(), section = sectionId ? project.arrangement.find(s => s.id === sectionId) : undefined;
     if (sectionId && !section) return;
     const seed = BigInt(useProjectSeed ? project.seed : this.randomCompositionSeed());
     const context = sectionProject(project, section);
     const length = section?.customChords?.length ?? section?.chordDegrees?.length ?? project.progression.length;
     const generated = generateHarmony(seed, length, BASE_KEY, context.scale, project.harmonySettings, project.melodyGlobal);
-    if (allSections) this.editAllSectionMusic(item => {
+    if (sectionScope) this.editSectionMusic(item => {
+      if (typeof sectionScope !== 'boolean' && item.useMelodyHarmony) return item;
       const local = sectionProject(project, item);
       const count = item.customChords?.length ?? item.chordDegrees?.length ?? project.progression.length;
       const harmony = generateHarmony(seed, count, BASE_KEY, local.scale, project.harmonySettings, project.melodyGlobal);
       return { ...item, chordDegrees: harmony.degrees, customChords: harmony.chords };
-    });
+    }, typeof sectionScope === 'boolean' ? undefined : sectionScope);
     else if (section) this.setSectionMusicalState(section.id, { chordDegrees: generated.degrees, customChords: generated.chords });
     else this.commit({ ...project, progression: generated.degrees, progressionChords: generated.chords });
+  }
+
+  previewProgressionRerolls(sectionId: string | undefined, sectionScope: boolean | readonly string[], roots: ProgressionRoots,
+    previous: readonly (readonly HarmonySlot[])[]) {
+    const project = this.state();
+    const section = project.arrangement.find(item => item.id === sectionId);
+    if (sectionId !== undefined && (!section || section.useMelodyHarmony)) return [];
+    const sectionIds = typeof sectionScope === 'boolean' ? undefined : sectionScope;
+    const targets = sectionScope ? project.arrangement.filter(item => !item.useMelodyHarmony && (!sectionIds || sectionIds.includes(item.id))) : [section];
+    if (roots.start !== undefined && roots.end !== undefined && roots.start !== roots.end
+      && targets.some(item => progressionRerollDurations(project, item).length === 1)) return [];
+
+    return rollProgressionChoices(project, section, roots, () => BigInt(this.randomCompositionSeed()), previous)
+      .map(choice => ({
+        slots: choice.slots,
+        apply: (): PartWorkflowResult => {
+          if (this.state() !== project) return 'invalid';
+          if (sectionScope) return this.editSectionMusic(item => {
+            if (item.useMelodyHarmony) return item;
+            const harmony = item === section ? choice : rollProgression(project, item, choice.seed, roots, choice.rank);
+            return { ...item, chordDegrees: harmony.degrees, customChords: harmony.chords };
+          }, sectionIds);
+          return section ? this.setSectionMusicalState(section.id, { chordDegrees: choice.degrees, customChords: choice.chords })
+            : this.setProgression(choice.degrees, choice.chords);
+        },
+      }));
   }
 
   addChord(): void {
@@ -2018,6 +2083,7 @@ export class ProjectService {
           if (recovery && typeof recovery.tabId === 'string' && typeof recovery.automaticSeed === 'boolean'
             && (recovery.workspaceRevision === null || typeof recovery.workspaceRevision === 'string')) {
             this.sessionRecovery = { tabId: recovery.tabId, automaticSeed: recovery.automaticSeed,
+              portableSaved: recovery.portableSaved === true ? true : undefined,
               workspaceRevision: recovery.workspaceRevision,
               pendingWorkspaceRevisions: Array.isArray(recovery.pendingWorkspaceRevisions)
                 ? recovery.pendingWorkspaceRevisions.filter(revision => typeof revision === 'string') : undefined,
@@ -2041,7 +2107,7 @@ export class ProjectService {
   private persist(): void {
     // Tab snapshots must follow every edit immediately, even before a save runs.
     const current = this.snapshotTab();
-    this.tabs.update(tabs => tabs.map(tab => tab.id === current.id ? current : tab));
+    this.tabs.update(tabs => tabs.map(tab => tab.id === current.id ? { ...tab, ...current } : tab));
     this.persistence.schedule();
   }
 
@@ -2060,6 +2126,7 @@ export class ProjectService {
       this.restoredSnapshots.get(project) ?? this.encodedSnapshots.get(project)) ?? null;
     const recovery: SessionRecovery = {
       tabId: activeId, automaticSeed: this.automaticSeed(), workspaceRevision: this.workspaceRevision,
+      portableSaved: this.tabs().find(tab => tab.id === activeId)?.portableSaved,
       projectSettingsVersion: PROJECT_SETTINGS_VERSION,
       pendingWorkspaceRevisions: [...this.pendingWorkspaceRevisions],
       pastSnapshotKeys: this.past.map(snapshotKey), futureSnapshotKeys: this.future.map(snapshotKey),
