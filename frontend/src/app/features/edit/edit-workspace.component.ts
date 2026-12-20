@@ -10,6 +10,7 @@ import { LiveRecordingComponent } from '../recording/live-recording.component';
 import { recordedSegments, keyboardLabels, type RecordedSpan, type RecordingPitch } from '../../core/audio/live-recording';
 import { SelectComponent } from '../../shared/select.component';
 import { CompactKnobComponent } from '../../shared/compact-knob.component';
+import { isScaleMode } from '../../core/music/scales';
 import { PhraseHarmonyComponent } from '../harmony/phrase-harmony.component';
 import { afterNextRender, Injector, ChangeDetectionStrategy, Component, HostListener, input, output, computed, inject, signal, TemplateRef, viewChild } from '@angular/core';
 import { DOCUMENT, TitleCasePipe } from '@angular/common';
@@ -20,9 +21,12 @@ import type { CompositionProject } from '../../core/project/project.model';
 import type { PhraseNote } from '../../core/music/phrase-note';
 import { generateTrackPhrase, phraseForTrack, layOutTrackPhrase } from '../../core/music/phrase';
 import { hasManualPhrase, type PhraseRangeEdit } from '../../core/music/phrase-range-edit';
+import { DEFAULT_MIDI_PPQ } from '../../core/music/midi-resolution';
 import { applyPhraseGlideEdits, clipGlideSegments, EMPTY_PHRASE_GLIDES, GLIDE_LANES, glideNeutral, glidesEqual,
-  PITCH_GLIDE_SEMITONES, replaceGlideSegments, shiftGlideSegments, type GlideLane, type GlideSegment,
+  replaceGlideSegments, shiftGlideSegments, type GlideLane, type GlideSegment,
   type TrackGlides } from '../../core/music/phrase-glides';
+import { FREEHAND_GLIDE_PEN, shapedPitchGlide, type GlidePen } from '../score/score-glide-pen';
+import { DEFAULT_PITCH_GLIDE_RANGE } from '../../core/music/pitch-glide-range';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
 import { PhraseEditHistory, phraseNotesEqual, snapMidiToScale, snapPhraseNoteStart, type PhraseEditSnapshot } from '../../core/music/phrase-edit';
 import { BASE_KEY, getDiatonicChords, getPitchClass } from '../../core/music/harmony';
@@ -207,6 +211,31 @@ export class EditWorkspaceComponent {
   readonly inspectorTemplate = viewChild.required<TemplateRef<unknown>>('inspector');
   readonly sectionId = input<string | null>(null);
   readonly section = computed(() => this.project().arrangement.find(section => section.id === this.sectionId()));
+  readonly sectionTempo = computed(() => this.section()?.context?.tempoBpm ?? this.project().tempoBpm);
+
+  setSectionTempo(value: number): void {
+    const section = this.section();
+    if (section && Number.isInteger(value) && value >= 30 && value <= 300)
+      this.projects.updateSectionContext(section.id, { tempoBpm: value });
+  }
+
+  setSectionScale(value: string): void {
+    const section = this.section();
+    if (!section || value !== '' && !isScaleMode(value)) return;
+    const previousScale = section.context?.scale ?? this.project().scale;
+    const nextScale = value === '' ? this.project().scale : value;
+    const result = this.projects.updateSectionContext(section.id, { scale: value === '' ? null : nextScale });
+    if (result === 'changed' && nextScale !== previousScale && this.projects.behaviorSettings().manualPhrasesFollowMode
+      && this.selectedPart() !== 'drums') {
+      const sourceScale = section.manualPhraseMode?.to ?? previousScale;
+      const converted = convertManualPhrase(this.draftNotes(), sourceScale, nextScale);
+      if (converted.some((note, index) => note !== this.draftNotes()[index])) {
+        this.draftNotes.set([...converted]);
+        this.markManual(this.editedTracks().map(track => track.id));
+        this.record();
+      }
+    }
+  }
   readonly phraseStartBeat = input<number>(0);
   readonly phraseLength = input<number | null>(null);
   readonly initialNoteId = input<string | null>(null);
@@ -253,7 +282,7 @@ export class EditWorkspaceComponent {
       .flatMap(({ notes }) => notes.map(note => note.midi));
     const slots = resolvedDrumSlots(project, pitches);
     return { name, ...exportPhraseMidi(name, context.tempoBpm, tracks,
-      this.midi.drumMapping(), this.preferences.midiPpq(), slots, routing) };
+      this.midi.drumMapping(), this.preferences.midiPpq(), slots, routing, project.pitchGlideRanges) };
   }
 
   async exportPhrase(routing: MidiExportRouting = 'project', drag = false): Promise<void> {
@@ -432,9 +461,9 @@ export class EditWorkspaceComponent {
     { value: 'global', label: 'Snap to global harmony' },
     { value: 'section', label: 'Snap to section harmony' },
   ] as const;
-  readonly harmonySnapping = signal('global');
+  readonly harmonySnapping = computed(() => this.preferences.preferences().harmonySnapping);
   setHarmonySnapping(value: string): void {
-    if (this.harmonySnappingOptions.some(option => option.value === value)) this.harmonySnapping.set(value);
+    if (this.harmonySnappingOptions.some(option => option.value === value)) this.preferences.setHarmonySnapping(value as 'off' | 'global' | 'section');
   }
   readonly snapToScale = computed(() => this.harmonySnapping() !== 'off' && this.selectedPart() !== 'drums');
   private readonly snappingHarmony = computed(() => {
@@ -535,11 +564,40 @@ export class EditWorkspaceComponent {
     { value: 'volume', label: 'Volume glide' },
   ] as const;
   readonly lane = signal('velocity');
+  readonly laneExpanded = signal(false);
   readonly glideLane = computed<GlideLane | null>(() => {
     const lane = this.lane();
     return lane === 'pitch' || lane === 'volume' ? lane : null;
   });
+  readonly glidePenOptions = {
+    pitch: [
+      { shape: 's-curve', label: 'S-shape' },
+      { shape: 'linear', label: 'Linear' },
+      { shape: 'convex', label: 'Convex' },
+      { shape: 'concave', label: 'Concave' },
+    ],
+    volume: [
+      { shape: 'sine', label: 'Sine tremolo' },
+      { shape: 'triangle', label: 'Triangle tremolo' },
+    ],
+  } as const;
+  readonly glideTicksPerBeat = DEFAULT_MIDI_PPQ;
+  private readonly glidePenShapes = signal<Partial<Record<GlideLane, string>>>({});
+  readonly glidePenTicks = signal<Readonly<Record<GlideLane, number>>>({ pitch: DEFAULT_MIDI_PPQ / 8, volume: DEFAULT_MIDI_PPQ / 2 });
+  readonly glidePen = computed<GlidePen>(() => {
+    const lane = this.glideLane();
+    if (!lane) return FREEHAND_GLIDE_PEN;
+    const shape = this.glidePenOptions[lane].find(option => option.shape === this.glidePenShapes()[lane])?.shape;
+    if (shape === 'sine' || shape === 'triangle') return { kind: 'tremolo', shape, ticks: this.glidePenTicks()[lane] };
+    if (shape) return { kind: 'semitone', shape, ticks: this.glidePenTicks()[lane] };
+    return FREEHAND_GLIDE_PEN;
+  });
   readonly glideTrack = signal<CompositionTrack | null>(null);
+  readonly glidePitchRange = computed(() => {
+    const track = this.glideTrack();
+    return track ? this.projects.project().pitchGlideRanges[track.midiChannel - 1] ?? DEFAULT_PITCH_GLIDE_RANGE
+      : DEFAULT_PITCH_GLIDE_RANGE;
+  });
   readonly canDrawGlides = computed(() => this.draftReady() && !this.recorder()?.running());
   readonly draftGlides = signal<TrackGlides>({});
   private baselineGlides: TrackGlides = {};
@@ -565,6 +623,15 @@ export class EditWorkspaceComponent {
     if (this.laneOptions.some(option => option.value === value)) this.lane.set(value);
   }
 
+  selectGlidePen(lane: GlideLane, shape: string): void {
+    this.glidePenShapes.update(pens => ({ ...pens, [lane]: shape }));
+  }
+
+  setGlidePenTicks(lane: GlideLane, event: Event): void {
+    const ticks = (event.target as HTMLInputElement).valueAsNumber;
+    if (Number.isSafeInteger(ticks) && ticks >= 1) this.glidePenTicks.update(values => ({ ...values, [lane]: ticks }));
+  }
+
   drawGlide(segments: readonly GlideSegment[]): void {
     const lane = this.glideLane();
     if (!lane || !segments.length) return;
@@ -581,10 +648,17 @@ export class EditWorkspaceComponent {
     const startBeat = selected.length ? Math.max(bounds.startBeat, Math.min(...selected.map(note => note.startBeat))) : 0;
     const endBeat = selected.length ? Math.min(bounds.endBeat, Math.max(...selected.map(note => note.startBeat + note.durationBeats))) : this.phraseBeats();
     if (endBeat <= startBeat) return;
-    this.drawGlide([{ startBeat, endBeat,
-      startValue: lane === 'pitch' || up ? 0 : 1,
-      endValue: lane === 'pitch' ? (up ? PITCH_GLIDE_SEMITONES : -PITCH_GLIDE_SEMITONES) : up ? 1 : 0,
-    }]);
+    if (lane === 'volume') {
+      this.drawGlide([{ startBeat, endBeat,
+        startValue: up ? 0 : 1,
+        endValue: up ? 1 : 0,
+      }]);
+      return;
+    }
+    const pen = this.glidePen();
+    const shape = pen.kind === 'semitone' ? pen.shape : 'linear';
+    this.drawGlide(shapedPitchGlide({ beat: startBeat, value: 0 },
+      { beat: endBeat, value: up ? this.glidePitchRange() : -this.glidePitchRange() }, shape));
   }
 
   clearGlideLane(): void {

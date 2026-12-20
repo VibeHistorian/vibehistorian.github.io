@@ -135,11 +135,11 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
     { ...number('entryPlacement', 'Entry Placement', 0, 100, 0), advanced: true,
       description: 'Leave more space before the phrase enters on an offbeat. Start Note still controls whether the planned entry sounds.' },
     { ...number('rhythmicGrouping', 'Rhythmic Grouping', 0, 100, 0), advanced: true,
-      description: 'Gather short attacks into bursts and leave more space between them. Speed and Pause still shape the amount of activity.' },
+      description: 'Gather short attacks into bursts and leave more space between them.' },
     { ...number('syncopation', 'Syncopation', -100, 100, 0), advanced: true,
-      description: 'Negative values favor the beat. Positive values anticipate the beat. Speed and Pause still shape the underlying rhythm.' },
+      description: 'Negative values favor the beat. Positive values anticipate the beat.' },
     { ...number('rhythmicReuse', 'Rhythmic Reuse', 0, 100, 0), advanced: true,
-      description: 'Reuse more of the rhythm and rest placements when a Word returns. Phrase endings can still vary.' },
+      description: 'Reuse more of the rhythm and rest placements when a Word returns.' },
     { ...number('motifLength', 'Motif Length', 0, 8, 0, ' bars'), advanced: true,
       description: 'Repeat a rhythm cell of this length inside the phrase using Rhythmic Reuse. Zero uses the whole phrase.' },
     { ...number('variationLocation', 'Variation Location', -100, 100, 0), advanced: true,
@@ -158,7 +158,7 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
     { ...number('splitChance', 'Split long', 0, 100, 0), advanced: true,
       description: 'Split skeleton notes longer than 0.7 beat into two notes, or three for selected dotted durations. Later notes are quieter.' },
     { ...number('startNoteChance', 'Start note', 0, 100, 100), advanced: true,
-      description: 'Chance to keep the first note of each chord on time. Otherwise delay and shorten it, or silence very short starts; the chord timeline stays fixed.' },
+      description: 'Chance to play the first note of each chord on time. Otherwise delay and shorten it, or silence very short starts.' },
     number('pauseChance', 'Pause', 0, 100, 0), number('swingPercent', 'Swing', 0, 100, 50),
     number('accents', 'Accent', 0, 100, 100),
     { ...number('velocityContrast', 'Velocity Contrast', -100, 100, 0),
@@ -214,9 +214,12 @@ export const PART_CONTROLS: Readonly<Record<ArrangedPart, readonly PartControl[]
     number('noteLengthMultiplier', 'Note length', 25, 200, 100), ...common],
 };
 
-export function settingsValues(settings: PartSettingsPatch, role: ArrangedPart): Readonly<Record<string, PartSettingValue>> {
+export function settingsValues(settings: PartSettingsPatch, role: ArrangedPart,
+  globals?: MelodyGlobalSettings): Readonly<Record<string, PartSettingValue>> {
+  const values = settings as Record<string, PartSettingValue>;
+  const inherited = role === 'melody' && globals ? { ...globals, ...values } as Record<string, PartSettingValue> : values;
   return Object.fromEntries(PART_CONTROLS[role].map((control) => [control.key,
-    (settings as Record<string, PartSettingValue>)[control.key]
+    inherited[control.key]
       ?? (role === 'arpeggio' && control.key === 'hitsPerPattern' && (settings as { rate?: string }).rate === 'sixteenth' ? 16 : control.defaultValue!)]));
 }
 
@@ -314,8 +317,8 @@ export function resolvePartTrack(track: CompositionTrack, section?: ArrangementS
 /** Store only values that differ from the role layer so the other controls keep inheriting. */
 export function sectionTrackSettingsDifferences(track: CompositionTrack, section: ArrangementSection,
   settings: PartSettingsPatch, globals?: MelodyGlobalSettings): PartSettingsPatch {
-  const inherited = settingsValues(resolvePartTrack(track, { ...section, trackPartOverrides: undefined }, globals).generatorSettings, track.role);
-  return copyPartSettings(Object.fromEntries(Object.entries(settingsValues(settings, track.role))
+  const inherited = settingsValues(resolvePartTrack(track, { ...section, trackPartOverrides: undefined }, globals).generatorSettings, track.role, globals);
+  return copyPartSettings(Object.fromEntries(Object.entries(settingsValues(settings, track.role, globals))
     .filter(([field, value]) => !partValuesEqual(value, inherited[field]))) as PartSettingsPatch);
 }
 

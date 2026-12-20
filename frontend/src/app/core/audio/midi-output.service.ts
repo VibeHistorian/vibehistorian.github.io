@@ -1,17 +1,19 @@
 import { computed, inject, Injectable, signal } from '@angular/core';
-import { midiDrumVelocity, midiPanValue, midiVolumeValue } from './mix-values';
+import { midiPanValue, midiScaledVelocity, midiVolumeValue } from './mix-values';
 import type { CompositionTrack } from '../project/track.model';
 import { ProjectService } from '../project/project.service';
 import type { DrumSlots } from '../music/drum-instruments';
 import { drumInstrumentLabel, mapDrumPitch, resolveDrumMapping } from '../music/drum-instruments';
+import { DEFAULT_PITCH_GLIDE_RANGE } from '../music/pitch-glide-range';
 import type { GlideLane } from '../music/phrase-glides';
-import { MIDI_EXPRESSION_CC, PITCH_BEND_SENSITIVITY } from '../music/midi-glides';
+import { MIDI_EXPRESSION_CC, pitchBendSensitivity } from '../music/midi-glides';
 import { midiVoicingControls, type VoiceMode } from '../music/track-voicing';
 
 interface ChannelConfiguration {
   readonly trackId: string;
   readonly program: number | null;
   readonly volume: number;
+  readonly volumePercent: number;
   readonly pan: number;
   readonly explicitVoiceMode: boolean;
   readonly voiceMode: VoiceMode;
@@ -21,6 +23,7 @@ interface ChannelConfiguration {
 interface TimedMessage {
   timestamp: number;
   readonly release?: TimedMessage;
+  readonly noteOff?: { readonly channel: number; readonly pitch: number };
   data: number[][];
 }
 
@@ -30,8 +33,11 @@ const REOPEN_TIMEOUT_MS = 750;
 const REOPEN_COOLDOWN_MS = 2000;
 const DISPATCH_AHEAD_MS = 180;
 const MAX_LATE_NOTE_GATE_MS = 35;
+const CANCELLED_NOTE_GATE_MS = 5;
+const NOTE_OFF_RECOVERY_MS = 1000;
 
 interface QueuedNote {
+  readonly channel: number;
   readonly attack: TimedMessage;
   readonly release: TimedMessage;
   readonly pitch: number;
@@ -44,7 +50,7 @@ function channelConfiguration(track: CompositionTrack, volume = track.mix.volume
   const voiceMode = track.role === 'drums' ? 'poly' : track.voiceMode ?? 'poly';
   return {
     trackId: track.id, program: track.role === 'drums' ? null : track.mix.program,
-    volume: midiVolumeValue(volume), pan: midiPanValue(track.mix.panPercent),
+    volume: midiVolumeValue(volume), volumePercent: volume, pan: midiPanValue(track.mix.panPercent),
     explicitVoiceMode: track.role !== 'drums' && track.voiceMode !== undefined,
     voiceMode, glideMs: voiceMode === 'poly' ? 0 : track.glideMs ?? 0,
   };
@@ -84,9 +90,12 @@ export class MidiOutputService {
   private readonly recovered = signal(0);
   private readonly channels = new Set<number>();
   private readonly glideValues = new Map<number, Partial<Record<GlideLane, number>>>();
+  private readonly pitchBendRanges = new Map<number, number>();
   private readonly configurations = new Map<number, ChannelConfiguration>();
   private readonly queuedNotes = new Map<number, QueuedNote[]>();
+  private readonly scheduledNotes = new Set<QueuedNote>();
   private readonly pendingMessages = new Set<TimedMessage>();
+  private readonly lastNoteOn = new Map<string, number>();
   private pruneAfter = 0;
   private dispatchTimer?: ReturnType<typeof setTimeout>;
   private dispatchAt = Infinity;
@@ -176,9 +185,9 @@ export class MidiOutputService {
     this.pruneMessages(now);
     const current = this.currentConfiguration(channel, now);
     const notes = this.queuedNotes.get(channel) ?? [];
-    const release: TimedMessage = { timestamp: end, data: [] };
+    const release: TimedMessage = { timestamp: end, data: [], noteOff: { channel, pitch } };
     const note: QueuedNote = {
-      attack: { timestamp: start, data: [], release },
+      channel, attack: { timestamp: start, data: [], release },
       release,
       pitch, velocity, audible: true, configuration: channelConfiguration(track),
     };
@@ -196,22 +205,24 @@ export class MidiOutputService {
       this.configurations.set(channel, configuration);
     }
     if (note.attack.data.length) this.channels.add(channel);
+    if (note.attack.data.length) this.lastNoteOn.set(`${channel}:${pitch}`, start);
     this.sendTimed(note.attack, now);
     this.sendTimed(note.release, now);
     if (needsRefresh && this.refreshNotes(channel, now)) this.resendPending(now);
   }
 
-  scheduleGlide(channelNumber: number, lane: GlideLane, value: number, timestamp: number): void {
+  scheduleGlide(channelNumber: number, lane: GlideLane, value: number, timestamp: number, pitchRange = DEFAULT_PITCH_GLIDE_RANGE): void {
     if (!this.output() || this.reopening || !Number.isFinite(timestamp)) return;
     const channel = channelNumber - 1;
     const values = this.glideValues.get(channel) ?? {};
-    if (values[lane] === value) return;
-    const firstPitch = lane === 'pitch' && values.pitch === undefined;
+    const bendRangeChanged = lane === 'pitch' && this.pitchBendRanges.get(channel) !== pitchRange;
+    if (bendRangeChanged) {
+      for (const [controller, setting] of pitchBendSensitivity(pitchRange)) this.send([0xb0 | channel, controller, setting], timestamp);
+      this.pitchBendRanges.set(channel, pitchRange);
+    }
+    if (values[lane] === value && !bendRangeChanged) return;
     values[lane] = value;
     this.glideValues.set(channel, values);
-    if (firstPitch) for (const [controller, setting] of PITCH_BEND_SENSITIVITY) {
-      this.send([0xb0 | channel, controller, setting], timestamp);
-    }
     if (lane === 'pitch') {
       const unsigned = value + 8192;
       this.send([0xe0 | channel, unsigned & 127, unsigned >> 7], timestamp);
@@ -219,7 +230,7 @@ export class MidiOutputService {
   }
 
   hold(track: CompositionTrack, pitch: number, velocity: number, slots?: DrumSlots): () => void {
-    if (track.role === 'drums') velocity = midiDrumVelocity(velocity, midiVolumeValue(track.mix.volumePercent), 127);
+    velocity = midiScaledVelocity(velocity, track.mix.volumePercent);
     if (velocity <= 0) return () => {};
     if (track.role === 'drums') pitch = mapDrumPitch(pitch, this.drumMapping(), slots, track.drumSlotPitch);
     const output = this.output(), channel = track.midiChannel - 1;
@@ -283,7 +294,7 @@ export class MidiOutputService {
         const change = tracks.get(note.configuration.trackId);
         if (!change) continue;
         if (change.volumePercent === undefined) note.configuration = channelConfiguration(change.track);
-        else note.configuration = { ...note.configuration, volume: midiVolumeValue(change.volumePercent) };
+        else note.configuration = { ...note.configuration, volume: midiVolumeValue(change.volumePercent), volumePercent: change.volumePercent };
         note.audible = change.audible ?? note.audible;
         refresh = true;
       }
@@ -312,11 +323,13 @@ export class MidiOutputService {
 
   private prepareNote(channel: number, note: QueuedNote, previous: ChannelConfiguration | undefined): ChannelConfiguration {
     const configuration = soundingConfiguration(note.configuration);
-    const velocity = configuration.program === null ? midiDrumVelocity(note.velocity, note.configuration.volume, 127) : note.velocity;
+    const velocity = midiScaledVelocity(note.velocity, note.configuration.volumePercent);
     if (!note.audible || velocity <= 0) {
+      this.scheduledNotes.delete(note);
       note.attack.data = [];
       note.release.data = [];
     } else {
+      this.scheduledNotes.add(note);
       note.attack.data = configurationMessages(channel, configuration, previous);
       note.attack.data.push([0x90 | channel, note.pitch, velocity]);
       note.release.data = [[0x80 | channel, note.pitch, 0]];
@@ -346,9 +359,20 @@ export class MidiOutputService {
   }
 
   private pruneMessages(now: number): void {
-    if (!this.output()?.clear || now < this.pruneAfter) return;
+    if (now < this.pruneAfter) return;
     this.pruneAfter = now + 50;
-    for (const message of this.pendingMessages) if (message.timestamp <= now) this.pendingMessages.delete(message);
+    for (const note of this.scheduledNotes) {
+      if (note.release.timestamp <= now) this.scheduledNotes.delete(note);
+    }
+    if (!this.output()?.clear) return;
+    for (const message of this.pendingMessages) {
+      if (message.timestamp <= now && (!message.noteOff || now - message.timestamp > NOTE_OFF_RECOVERY_MS)) {
+        this.pendingMessages.delete(message);
+      }
+    }
+    for (const [key, timestamp] of this.lastNoteOn) {
+      if (now - timestamp > NOTE_OFF_RECOVERY_MS * 2) this.lastNoteOn.delete(key);
+    }
   }
 
   private sendTimed(message: TimedMessage, now: number): void {
@@ -371,7 +395,6 @@ export class MidiOutputService {
     clearTimeout(this.dispatchTimer);
     this.dispatchAt = timestamp;
     this.dispatchTimer = setTimeout(() => {
-      this.dispatchAt = Infinity;
       this.dispatchTimer = undefined;
       this.flushPending();
     }, Math.max(0, Math.ceil(timestamp - now)));
@@ -382,7 +405,12 @@ export class MidiOutputService {
     const output = this.output();
     if (!output || output.clear || this.reopening || !this.pendingMessages.size) return;
     const now = performance.now();
-    if (now < this.dispatchAt) return;
+    if (now < this.dispatchAt) {
+      const next = this.dispatchAt;
+      this.dispatchAt = Infinity;
+      this.armDispatch(next, now);
+      return;
+    }
     clearTimeout(this.dispatchTimer);
     this.dispatchTimer = undefined;
     this.dispatchAt = Infinity;
@@ -420,20 +448,48 @@ export class MidiOutputService {
     // and replay all still-pending packets, including unrelated note releases.
     try { output.clear(); }
     catch (error) { this.handleFailure(output, 'clear', error); return; }
-    for (const message of this.pendingMessages) {
-      if (message.timestamp <= now) this.pendingMessages.delete(message);
-      else for (const data of message.data) this.transmit(data, message.timestamp);
+    // A note-off whose timestamp just passed may still be waiting in the native
+    // queue when clear() runs. Retain recent releases across pruning so they
+    // can be replayed after clear(), which otherwise can leave a note held.
+    const pending = [...this.pendingMessages].sort((left, right) => left.timestamp - right.timestamp);
+    for (const message of pending) {
+      // Future packets must survive every subsequent clear, including muted
+      // attacks that may be re-enabled before their timestamp.
+      if (message.timestamp <= now) {
+        this.pendingMessages.delete(message);
+        if (!message.noteOff) continue;
+      }
+      if (message.noteOff && message.timestamp <= now) {
+        const key = `${message.noteOff.channel}:${message.noteOff.pitch}`;
+        const lastAttack = this.lastNoteOn.get(key) ?? -Infinity;
+        if (lastAttack > message.timestamp && lastAttack <= now) continue;
+      }
+      const timestamp = message.timestamp <= now ? undefined : message.timestamp;
+      for (const data of message.data) this.transmit(data, timestamp);
     }
   }
 
   readonly silence = (): void => {
     const output = this.output();
+    const now = performance.now();
+    const releases = output?.state === 'connected' && !this.reopening
+      ? [...this.scheduledNotes].filter(note => note.attack.data.length && note.release.timestamp > now
+        && (output.clear || !this.pendingMessages.has(note.attack)))
+      : [];
     const reset = this.resetMessages();
     this.discardSchedule();
-    if (output && !output.clear) this.restartAfter = this.submittedThrough;
     if (output?.state === 'connected' && !this.reopening) {
       try { output.clear?.(); } catch { /* Still try to silence any sounding notes. */ }
+      for (const note of releases) {
+        const timestamp = output.clear || note.attack.timestamp <= now ? undefined
+          : note.attack.timestamp + CANCELLED_NOTE_GATE_MS;
+        if (timestamp !== undefined) this.submittedThrough = Math.max(this.submittedThrough, timestamp);
+        this.transmit([0x80 | note.channel, note.pitch, 0], timestamp);
+      }
+      if (!output.clear) this.restartAfter = this.submittedThrough;
       this.sendReset(output, reset);
+    } else if (output && !output.clear) {
+      this.restartAfter = this.submittedThrough;
     }
   };
 
@@ -488,8 +544,11 @@ export class MidiOutputService {
     this.channels.clear();
     this.configurations.clear();
     this.queuedNotes.clear();
+    this.scheduledNotes.clear();
     this.pendingMessages.clear();
+    this.lastNoteOn.clear();
     this.glideValues.clear();
+    this.pitchBendRanges.clear();
   }
 
   ngOnDestroy(): void {

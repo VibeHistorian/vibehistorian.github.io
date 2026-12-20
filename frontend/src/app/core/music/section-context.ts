@@ -138,14 +138,18 @@ export function projectTempoMap(project: CompositionProject): TempoPoint[] {
 }
 
 /** Search after the first tempo point so pickups and single-tempo maps use that point. */
-export function beatToSeconds(map: readonly TempoPoint[], beat: number): number {
+export function tempoPointAtBeat(map: readonly TempoPoint[], beat: number): TempoPoint {
   let low = 1, high = map.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
     if (map[middle].beat <= beat) low = middle + 1;
     else high = middle;
   }
-  const point = map[low - 1];
+  return map[low - 1];
+}
+
+export function beatToSeconds(map: readonly TempoPoint[], beat: number): number {
+  const point = tempoPointAtBeat(map, beat);
   return point.seconds + (beat - point.beat) * 60 / point.bpm;
 }
 

@@ -9,6 +9,7 @@ import { UiPreferencesService } from '../../core/ui/ui-preferences.service';
 import { shortcutLabel } from '../../core/ui/shortcuts';
 import { ContextMenuComponent, type ContextMenuItem, type ContextMenuAction } from '../../shared/context-menu.component';
 import { DuplicateTrackDialogComponent } from '../tracks/duplicate-track-dialog.component';
+import { MorphInverseDialogComponent } from '../tracks/morph-inverse-dialog.component';
 import { Dialog } from '@angular/cdk/dialog';
 import { Overlay } from '@angular/cdk/overlay';
 import { CdkScrollable } from '@angular/cdk/scrolling';
@@ -58,7 +59,7 @@ import { WorkspaceUiService } from '../../core/ui/workspace-ui.service';
 import type { SettingsSelection } from '../../core/ui/workspace-ui.service';
 import { ArrangementOverviewComponent } from '../arrangement/arrangement-overview.component';
 import { ScoreCanvasComponent } from '../score/score-canvas.component';
-import { harmonicNotePitchBounds } from '../score/score-geometry';
+import { harmonicNotePitchBounds, scoreTimelinePixel } from '../score/score-geometry';
 import { ScoreChordLabelsDirective } from '../score/score-chord-labels.directive';
 import type { ScoreAudition, ScoreCanvasNote, ScoreCanvasTrack, ScoreTimeFocus, ScoreViewport } from '../score/score-canvas.component';
 import { EditWorkspaceComponent } from '../edit/edit-workspace.component';
@@ -71,7 +72,7 @@ import { SelectComponent } from '../../shared/select.component';
 import { TrackGenerationPolicyComponent } from '../tracks/track-generation-policy.component';
 import { DEFAULT_TRACK_POLICIES } from '../../core/music/track-generation';
 import { DEFAULT_INSTRUMENT_POLICIES, INSTRUMENT_POOLS } from '../../core/music/instrument-generation';
-import { resolvePartTrack, settingsValues, partValuesEqual, type PartSettingValue } from '../../core/music/part-settings';
+import { PART_CONTROLS, resolvePartTrack, settingsValues, partValuesEqual, type PartSettingValue } from '../../core/music/part-settings';
 
 type TrackRow = CompositionTrack & {
   readonly color: ArrangedPart;
@@ -109,6 +110,7 @@ export class WorkspaceCanvasComponent {
   private trackContextItems(track: CompositionTrack, trackCount: number): readonly ContextMenuItem[] {
     const disabled = this.editing();
     const items: ContextMenuItem[] = [
+      { id: 'morph', label: 'Morph', children: [{ id: 'morph-inverse', label: 'Inverse', disabled }] },
       { id: 'edit-notes', label: 'Edit notes', disabled },
       { id: 'duplicate', label: 'Duplicate', disabled: disabled || trackCount >= 64,
         children: [{ id: 'empty', label: 'Global (empty)' }, { id: 'events', label: 'Global + Events' }] },
@@ -122,7 +124,9 @@ export class WorkspaceCanvasComponent {
   trackContextAction(trackId: string, action: ContextMenuAction): void {
     const track = this.project().tracks.find(track => track.id === trackId);
     if (this.editing() || !track) return;
-    if (action.id === 'edit-notes') {
+    if (action.id === 'morph-inverse') {
+      this.openMorphInverseDialog({ kind: 'global-track', trackId }, track.role, action.x, action.y);
+    } else if (action.id === 'edit-notes') {
       this.openTrackEditor(trackId);
     } else if (action.id === 'restore-generated') {
       this.restoreTrackPhrase(track);
@@ -189,10 +193,36 @@ export class WorkspaceCanvasComponent {
     const result = this.projects.loadSectionRolePreset(sectionId, role, preset.tracks);
     this.allRoleMessage.set(result === 'invalid' ? 'Cannot load preset. Check section settings.' : '');
   }
+  morphArrangementCell(target: { readonly sectionId: string; readonly role?: ArrangedPart; readonly trackId?: string; readonly x: number; readonly y: number }): void {
+    if (this.editing()) return;
+    if (target.role) this.openMorphInverseDialog({ kind: 'section-role', sectionId: target.sectionId, role: target.role }, target.role, target.x, target.y);
+    else if (target.trackId) {
+      const track = this.project().tracks.find(item => item.id === target.trackId);
+      if (track) this.openMorphInverseDialog({ kind: 'section-track', sectionId: target.sectionId, trackId: target.trackId }, track.role, target.x, target.y);
+    }
+  }
+  duplicateOverviewTracks(target: { readonly sectionId: string; readonly role?: ArrangedPart; readonly trackId?: string }): void {
+    if (this.editing()) return;
+    if (target.role) this.projects.duplicateSectionTracks(target.sectionId, { role: target.role });
+    else if (target.trackId) this.projects.duplicateSectionTracks(target.sectionId, { trackId: target.trackId });
+  }
+  private openMorphInverseDialog(scope: PartSettingsScope, role: ArrangedPart, x: number, y: number): void {
+    this.presetDialogs.open(MorphInverseDialogComponent, {
+      ariaLabel: 'Morph inverse options', data: { scope, role }, backdropClass: 'cdk-overlay-transparent-backdrop',
+      positionStrategy: this.contextOverlay.position().global()
+        .left(`${Math.max(8, Math.min(x, window.innerWidth - 308))}px`)
+        .top(`${Math.max(8, Math.min(y, window.innerHeight - 300))}px`),
+    });
+  }
   readonly allRoleExpanded = signal(false);
   readonly allRoleMessage = signal('');
   readonly allTrackIds = computed(() => this.projectTracks().map(track => track.id));
   readonly canRerollAll = computed(() => this.project().tracks.some(track => !track.rerollLocked));
+  readonly trackFullyLocked = computed(() => new Map(this.project().tracks.map(track => {
+    const locks = new Set(track.parameterLocks ?? []);
+    const controls = PART_CONTROLS[track.role];
+    return [track.id, controls.length > 0 && controls.every(control => locks.has(control.key))] as const;
+  })));
   rerollAll(instrumentsOnly = false, overrideRoleToggles = false): void {
     if (this.editing()) return;
     const result = this.projects.rerollAllTracks(instrumentsOnly, overrideRoleToggles);
@@ -224,6 +254,9 @@ export class WorkspaceCanvasComponent {
   });
   readonly instrumentSelectOptions = computed(() => Object.fromEntries(Object.entries(this.trackInstrumentOptions()).map(([id, options]) => [id, options.map(instrument => ({ value: instrument.program, label: `${instrument.name} · ${instrument.program + 1}` }))])));
   readonly channelSelectOptions = computed(() => this.midiChannels.map(channel => ({ value: channel, label: 'CH ' + channel.toString().padStart(2, '0') })));
+  channelOptionsFor(track: CompositionTrack) { return track.role === 'drums'
+    ? [{ value: 10, label: 'CH 10' }]
+    : this.channelSelectOptions(); }
   readonly sectionSelectOptions = computed(() => this.sectionTypes.map(type => ({ value: type, label: this.sectionLabel(type) })));
 
   readonly partSettingsInInspector = signal(this.isPartSettingsHeightLimited());
@@ -302,7 +335,7 @@ export class WorkspaceCanvasComponent {
   readonly drumInstruments = DRUM_INSTRUMENTS;
   readonly sectionTypes = SECTION_TYPES;
   readonly chords = computed(() => getDiatonicChords(BASE_KEY, this.project().scale));
-  readonly midiChannels = Array.from({ length: 16 }, (_, index) => index + 1);
+  readonly midiChannels = Array.from({ length: 16 }, (_, index) => index + 1).filter(channel => channel !== 10);
   readonly roles = ARRANGED_PARTS.map((role) => ({ role, name: ROLE_NAMES[role] }));
   readonly generationAvailable = PART_GENERATION_AVAILABLE;
   protected readonly hasManualPhrase = hasManualPhrase;
@@ -346,6 +379,7 @@ export class WorkspaceCanvasComponent {
     this.rerollFeedback.set(result === 'invalid' ? { project: this.project(), role, message: 'Invalid instrument rule.' } : null);
   }
   canRerollRole(role: ArrangedPart): boolean { return this.project().tracks.some(track => track.role === role && !track.rerollLocked); }
+
   rerollMessageFor(role: ArrangedPart): string | null | undefined { return this.rerollFeedback()?.role === role ? this.rerollMessage() : null; }
 
   changeRoleCount(role: ArrangedPart, event: Event): void {
@@ -534,7 +568,7 @@ export class WorkspaceCanvasComponent {
     const range = this.workspaceUi.sectionRange();
     return range ? { ...range } : { fullScore: true };
   });
-  readonly scoreViewport = signal<ScoreViewport>({ scale: 1, offsetPercent: 0, width: 0, laneHeight: 40, verticalOffset: 0, scoreHeight: 0 });
+  readonly scoreViewport = signal<ScoreViewport>({ scale: 1, horizontalOffsetPixels: 0, width: 0, laneHeight: 40, verticalOffset: 0, scoreHeight: 0 });
 
   readonly scoreEditBounds = computed(() => {
     const project = this.projects.projectWithoutVolumeChanges();
@@ -583,6 +617,9 @@ export class WorkspaceCanvasComponent {
   });
   readonly scoreTimelineBeats = computed(() => this.scoreTimelineBounds().endBeat - this.scoreTimelineBounds().startBeat);
   private readonly recording = inject(LiveRecordingService);
+  readonly playheadBeatsPerFrame = computed(() => this.playback.playheadBeatsPerFrame());
+  readonly scorePlayheadBeatsPerFrame = computed(() => this.editing() && this.recording.phraseBeat() !== null
+    ? this.recording.playheadBeatsPerFrame() : this.playheadBeatsPerFrame());
   readonly scorePlayheadFlashing = computed(() => this.editing() && this.recording.countInFlash());
   readonly scoreRecordingColumnBeat = computed(() => {
     if (!this.editing() || !this.editor()?.recordingBeatColumn()) return null;
@@ -695,10 +732,11 @@ export class WorkspaceCanvasComponent {
   }));
   readonly scoreChordBoundaries = computed(() => this.scoreRulerSections().flatMap(section =>
     section.slots.map(slot => ({ beat: slot.endBeat, hue: slot.chord.hue }))));
+  readonly scoreRulerWidth = computed(() => this.scoreViewport().width);
+  private readonly scoreRulerTimelineWidth = computed(() => this.scoreViewport().width * this.scoreViewport().scale);
+  readonly scoreRulerTransform = computed(() => `translateX(${-this.scoreViewport().horizontalOffsetPixels}px)`);
   scoreHeaderX(beat: number): number {
-    const viewport = this.scoreViewport();
-    // Match the canvas's floor(x) + 0.5 stroke center with a one-pixel DOM strip.
-    return Math.floor(((beat - this.scoreTimelineBounds().startBeat) / Math.max(1, this.scoreTimelineBeats()) - viewport.offsetPercent / 100) * viewport.width * viewport.scale);
+    return scoreTimelinePixel(beat, this.scoreTimelineBounds().startBeat, this.scoreTimelineBeats(), this.scoreRulerTimelineWidth());
   }
   readonly scoreHeaderSections = computed(() => this.scoreRulerSections().map(section => {
     const left = this.scoreHeaderX(section.startBeat);

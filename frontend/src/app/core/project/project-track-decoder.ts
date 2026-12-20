@@ -88,7 +88,12 @@ export function decodeTracks(value: unknown, decodeGlides = decodePhraseGlideEdi
     if (track.voiceMode !== undefined) decoded = { ...decoded, voiceMode: track.voiceMode };
     if (track.glideMs !== undefined) decoded = { ...decoded, glideMs: track.glideMs };
     if (track.orderOffset !== undefined) decoded = { ...decoded, orderOffset: track.orderOffset };
-    if (track.rerollLocked !== undefined) decoded = { ...decoded, rerollLocked: track.rerollLocked };
+    // Older projects stored the track switch independently of the control locks.
+    if (track.rerollLocked) {
+      decoded = { ...decoded, rerollLocked: true, parameterLocks: PART_CONTROLS[decoded.role].map(control => control.key) };
+    } else if (track.parameterLocks?.length === PART_CONTROLS[decoded.role].length) {
+      decoded = { ...decoded, rerollLocked: true };
+    } else if (track.rerollLocked !== undefined) decoded = { ...decoded, rerollLocked: false };
     if (track.instrumentLocked !== undefined) decoded = { ...decoded, instrumentLocked: track.instrumentLocked };
     if (track.instrumentPool !== undefined) {
       const instrumentPool = INSTRUMENT_POOLS[track.instrumentPool].includes(mix.program) ? track.instrumentPool : 'ALL';

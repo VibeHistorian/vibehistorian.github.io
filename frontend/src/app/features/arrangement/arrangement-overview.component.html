@@ -14,7 +14,7 @@
       <button type="button" class="reroll-button icon-button" (click)="$event.stopPropagation(); randomizeRequested.emit()"
         aria-label="Reroll arrangement" vcTooltip="Reroll the whole arrangement: section structure and track presence">↻</button>
       <button type="button" class="reroll-button icon-button variations-button" (click)="$event.stopPropagation(); variationsRequested.emit()"
-        aria-label="Inspect whole arrangement variations" vcTooltip="Review or reroll variations, keeping section order and presence">◇</button>
+        aria-label="Inspect whole arrangement variations" vcTooltip="Review or reroll arrangement variations">◇</button>
       <button type="button" class="arrangement-toggle" [class.active]="!!project().randomizeArrangementOnCompose"
         [attr.aria-pressed]="!!project().randomizeArrangementOnCompose" aria-label="Arrangement On Compose"
         vcTooltip="On Compose: reroll arrangement when global Compose runs"
@@ -33,7 +33,7 @@
   <div class="overview-scroll" #scrollHost (scroll)="onScroll()">
     <div class="overview-content" #scrollContent>
       <div class="overview-viewport" #viewport>
-        <vc-context-menu [items]="presetItems()" (action)="chooseRolePreset($event.id)">
+        <vc-context-menu [items]="presetItems()" (action)="chooseContextAction($event)">
           <canvas #scoreCanvas tabindex="0" role="application"
             aria-label="Arrangement overview. Select sections, edit presence and reroll settings. View and customize interactions in Settings > Shortcuts. Arrow keys navigate; Enter activates."
             aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Enter"

@@ -19,6 +19,8 @@ import (
 const (
 	whCBT             = 5
 	hcbtActivate      = 5
+	hcbtCreateWnd     = 3
+	wmSetFocus        = 0x0007
 	wmNCDestroy       = 0x0082
 	wmSysCommand      = 0x0112
 	scKeyMenu         = 0xF100
@@ -66,6 +68,10 @@ func configurePortableStorage(appOptions *options.App, app *App, executableDir s
 }
 
 func runDesktop(appOptions *options.App, app *App) error {
+	if len(os.Args) == 3 && os.Args[1] == monitorArg {
+		monitorExit(os.Args[2])
+		return nil
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate VibeComposer executable: %w", err)
@@ -78,6 +84,11 @@ func runDesktop(appOptions *options.App, app *App) error {
 		return err
 	}
 
+	directory, err := os.Getwd()
+	if app.portableRoot != "" || err != nil {
+		directory = filepath.Dir(executable)
+	}
+	installCrashReporting(appOptions, executable, directory)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -90,6 +101,7 @@ func runDesktop(appOptions *options.App, app *App) error {
 	setWindowsHook := user32.NewProc("SetWindowsHookExW")
 	callNextHook := user32.NewProc("CallNextHookEx")
 	unhookWindowsHook := user32.NewProc("UnhookWindowsHookEx")
+	isWindowEnabled := user32.NewProc("IsWindowEnabled")
 
 	comctl32 := windows.NewLazySystemDLL("comctl32.dll")
 	setWindowSubclass := comctl32.NewProc("SetWindowSubclass")
@@ -101,6 +113,15 @@ func runDesktop(appOptions *options.App, app *App) error {
 	defSubclassProc := comctl32.NewProc("DefSubclassProc")
 	var subclass uintptr
 	subclass = windows.NewCallback(func(hwnd uintptr, message uint32, wParam, lParam, id, _ uintptr) uintptr {
+		// The file picker can send WM_SETFOCUS before it re-enables its owner.
+		// Wails calls MoveFocus on this disabled window, which WebView2 rejects
+		// with E_INVALIDARG and go-webview2 v1.0.22 turns into os.Exit(1).
+		// WebView2 restores focus itself once the dialog finishes closing.
+		if message == wmSetFocus {
+			if enabled, _, _ := isWindowEnabled.Call(hwnd); enabled == 0 {
+				return 0
+			}
+		}
 		if message == wmMidiFileDrag && handleMidiFileDrag(windows.HWND(hwnd)) {
 			return 0
 		}
@@ -117,8 +138,8 @@ func runDesktop(appOptions *options.App, app *App) error {
 		return result
 	})
 
-	// Wails exposes no HWND callback. Find its main window on first activation,
-	// while running on the window's own thread as SetWindowSubclass requires.
+	// Wails exposes no HWND callback. Watch creation as well as activation,
+	// since a background launch can receive dialog focus before activation.
 	var hook uintptr
 	stopWatching := func() {
 		if hook != 0 {
@@ -127,8 +148,8 @@ func runDesktop(appOptions *options.App, app *App) error {
 			}
 		}
 	}
-	watchActivation := windows.NewCallback(func(code int32, wParam, lParam uintptr) uintptr {
-		if code == hcbtActivate {
+	watchWindow := windows.NewCallback(func(code int32, wParam, lParam uintptr) uintptr {
+		if code == hcbtCreateWnd || code == hcbtActivate {
 			var className [256]uint16
 			count, _ := windows.GetClassName(windows.HWND(wParam), &className[0], int32(len(className)))
 			if windows.UTF16ToString(className[:count]) == windowClass {
@@ -136,14 +157,14 @@ func runDesktop(appOptions *options.App, app *App) error {
 					log.Print("Could not install Windows window subclass")
 				} else {
 					midiDragWindow.Store(wParam)
+					stopWatching()
 				}
-				stopWatching()
 			}
 		}
 		result, _, _ := callNextHook.Call(0, uintptr(code), wParam, lParam)
 		return result
 	})
-	hookHandle, _, err := setWindowsHook.Call(whCBT, watchActivation, 0, uintptr(windows.GetCurrentThreadId()))
+	hookHandle, _, err := setWindowsHook.Call(whCBT, watchWindow, 0, uintptr(windows.GetCurrentThreadId()))
 	hook = hookHandle
 	if hook == 0 {
 		log.Printf("Could not watch for the Wails window to install its Windows subclass: %v", err)

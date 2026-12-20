@@ -2,7 +2,7 @@ import { TooltipDirective } from '../../shared/tooltip.directive';
 import { NgTemplateOutlet } from '@angular/common';
 import { SettingsRowComponent } from './settings-row.component';
 import { MidiInputService } from '../../core/audio/midi-input.service';
-import { SCORE_NOTE_SHAPES } from '../../core/ui/ui-preferences';
+import { ARRANGEMENT_ROW_SIZINGS, SCORE_NOTE_SHAPES } from '../../core/ui/ui-preferences';
 import { MIDI_PPQ_CHOICES } from '../../core/music/midi-resolution';
 import { version } from '../../../../package.json';
 import { CdkDrag, CdkDragHandle } from '@angular/cdk/drag-drop';
@@ -34,6 +34,7 @@ import { HARMONY_GENERATIONS } from '../../core/music/contextual-harmony';
 import { DEFAULT_HARMONY_SETTINGS, type HarmonySettings } from '../../core/music/harmony-voicing';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
 import { MAX_DRUM_SOUNDS, type DrumMappingPreference } from '../../core/music/drum-instruments';
+import { DEFAULT_PITCH_GLIDE_RANGE, PITCH_GLIDE_RANGES, validPitchGlideRange } from '../../core/music/pitch-glide-range';
 import { openInSystemBrowser } from '../../core/wails/wails-api';
 
 interface SettingsCheckboxRow {
@@ -67,6 +68,7 @@ const PROJECT_CATEGORIES = [
 export class SettingsDialogComponent {
   readonly appVersion = version;
   readonly scoreNoteShapes = SCORE_NOTE_SHAPES;
+  readonly arrangementRowSizings = ARRANGEMENT_ROW_SIZINGS;
   readonly maxDrumSounds = MAX_DRUM_SOUNDS;
   readonly isProject = inject<'project' | null>(DIALOG_DATA) === 'project';
   readonly preferences = inject(UiPreferencesService);
@@ -75,6 +77,10 @@ export class SettingsDialogComponent {
   readonly defaultSectionTypeChances = DEFAULT_SECTION_TYPE_CHANCES;
   readonly soundSettings = computed<ProjectSoundSettings>(() => this.isProject
     ? this.projects.project() : this.preferences.preferences().projectDefaults);
+  readonly defaultPitchGlideRange = computed(() => this.preferences.preferences().projectDefaults.defaultPitchGlideRange
+    ?? DEFAULT_PITCH_GLIDE_RANGE);
+  readonly pitchGlideRangeOptions = PITCH_GLIDE_RANGES.map(range => ({ value: String(range), label: String(range) }));
+  readonly midiChannels = Array.from({ length: 16 }, (_, index) => index + 1);
 
   updateBehavior(patch: Partial<ProjectBehaviorSettings>): void {
     if (this.isProject) this.projects.updateProjectBehavior(patch);
@@ -102,6 +108,34 @@ export class SettingsDialogComponent {
     const midiPadding = { ...this.soundSettings().midiPadding, [role]: value };
     if (this.isProject) this.projects.updateSettings({ midiPadding });
     else this.preferences.updateProjectSoundDefaults({ midiPadding });
+  }
+
+  setMidiExportTrackOrder(value: string): void {
+    if (value !== 'midi-channel' && value !== 'track-role') return;
+    if (this.isProject) this.projects.updateSettings({ midiExportTrackOrder: value });
+    else this.preferences.updateProjectSoundDefaults({ midiExportTrackOrder: value });
+  }
+
+  setMidiExportChannelPadding(enabled: boolean): void {
+    if (this.isProject) this.projects.updateSettings({ midiExportChannelPadding: enabled });
+    else this.preferences.updateProjectSoundDefaults({ midiExportChannelPadding: enabled });
+  }
+
+  setMidiCombineDrumTracks(enabled: boolean): void {
+    if (this.isProject) this.projects.updateSettings({ midiCombineDrumTracks: enabled });
+    else this.preferences.updateProjectSoundDefaults({ midiCombineDrumTracks: enabled });
+  }
+
+  setDefaultPitchGlideRange(value: string): void {
+    const range = Number(value);
+    if (validPitchGlideRange(range)) this.preferences.updateProjectSoundDefaults({ defaultPitchGlideRange: range });
+  }
+
+  setPitchGlideRange(channel: number, value: string): void {
+    if (!this.isProject || !validPitchGlideRange(Number(value))) return;
+    const ranges = [...this.projects.project().pitchGlideRanges];
+    ranges[channel - 1] = Number(value);
+    this.projects.updateSettings({ pitchGlideRanges: ranges });
   }
 
   updateMelody(patch: Partial<MelodyGlobalSettings>): void {
@@ -180,7 +214,7 @@ export class SettingsDialogComponent {
       },
       {
         label: "Reroll presence too",
-        description: "Include track presence when rerolling whole-arrangement variations. Review both changes in the variations popup before Apply. Section order stays fixed.",
+        description: "Include track presence when rerolling whole-arrangement variations.",
         descriptionId: "variation-presence-description",
         scope: "compose",
         ariaLabel: "Reroll presence too",
@@ -199,7 +233,7 @@ export class SettingsDialogComponent {
       },
       {
         label: "Highlight audible",
-        description: "Show only tracks audible under the current Solo/Mute settings. Score role filters still apply. Saved in your UI preferences.",
+        description: "Filter the score to tracks audible under the current Solo/Mute settings.",
         descriptionId: "highlight-audible-description",
         ariaLabel: "Highlight audible",
         checked: () => this.preferences.syncScoreMix(),
@@ -207,7 +241,7 @@ export class SettingsDialogComponent {
       },
       {
         label: "Chord-based grid subdivisions",
-        description: "Show faint lines in each chord's color at its ending beat. Saved in your UI preferences.",
+        description: "Show faint lines in each chord's color at its ending beat.",
         descriptionId: "score-chord-grid-description",
         ariaLabel: "Chord-based grid subdivisions",
         checked: () => this.preferences.scoreChordGrid(),
@@ -215,7 +249,7 @@ export class SettingsDialogComponent {
       },
       {
         label: "Outline non-selected tracks",
-        description: "Show notes from all non-selected tracks as outlines in the score canvas. Saved in your UI preferences.",
+        description: "Show notes from unselected tracks as outlines in the score.",
         descriptionId: "score-outline-tracks-description",
         ariaLabel: "Outline non-selected tracks",
         checked: () => this.preferences.scoreOutlineOtherTracks(),
@@ -223,7 +257,7 @@ export class SettingsDialogComponent {
       },
       {
         label: "Ghost notes from other tracks",
-        description: "Show other tracks in the phrase editor as outlines at half opacity. Ghost notes are informational only. Saved in your UI preferences.",
+        description: "Show notes from other tracks as faint outlines in the phrase editor.",
         descriptionId: "score-ghost-notes-description",
         ariaLabel: "Ghost notes from other tracks",
         checked: () => this.preferences.scoreGhostNotes(),
@@ -240,14 +274,14 @@ export class SettingsDialogComponent {
       },
       {
         label: "Match keyboard scale/key",
-        description: "Match keyboard note recording to the selected harmony. Shift raises a mapped note by one semitone. MIDI input keeps its original pitches.",
+        description: "Map computer keyboard keys to scale degrees when recording. Hold Shift to raise a note by one semitone.",
         ariaLabel: "Match keyboard scale/key",
         checked: () => this.preferences.preferences().keyboardMatchScale,
         change: (checked: boolean) => this.preferences.setRecordingOption('keyboardMatchScale', checked)
       },
       {
         label: "Recording count-in",
-        description: "Wait one full phrase or section loop before capturing input. The recording tick remains optional after the count-in.",
+        description: "Wait one full phrase or section loop before capturing input.",
         ariaLabel: "Recording count-in",
         checked: () => this.preferences.preferences().recordingCountIn,
         change: (checked: boolean) => this.preferences.setRecordingOption('recordingCountIn', checked)
@@ -298,6 +332,10 @@ export class SettingsDialogComponent {
   readonly panelLayoutOptions = PANEL_LAYOUT_OPTIONS;
   readonly fontChoices = FONT_CHOICES;
   readonly roles = ARRANGED_PARTS;
+  readonly midiExportTrackOrderOptions = [
+    { value: 'midi-channel', label: 'By MIDI Channel (drums last)' },
+    { value: 'track-role', label: 'By Track Role' },
+  ];
   readonly themeColors = THEME_COLORS;
   readonly colorAdjustments = COLOR_ADJUSTMENTS;
   readonly colorAdjustmentScopeOptions = COLOR_ADJUSTMENT_SCOPE_OPTIONS;

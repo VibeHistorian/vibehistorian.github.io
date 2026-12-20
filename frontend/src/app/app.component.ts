@@ -22,6 +22,7 @@ import { WorkspaceUiService } from './core/ui/workspace-ui.service';
 import { translateJavaConfig } from './core/project/java-config-translator';
 import { isEditingText, usesArrowKeys, usesSpaceKey } from './shared/keyboard-shortcuts';
 import { MIDI_DRAG_AVAILABLE, MidiDragTileComponent } from './shared/midi-drag-tile.component';
+import { reportDesktopFailure, traceProjectImport } from './core/wails/desktop-errors';
 import { dragMidiFile } from './core/wails/wails-api';
 
 @Component({
@@ -223,6 +224,7 @@ export class AppComponent {
     // A tab switched during import should never be the target of a replacement.
     const destination = () => activation === this.projects.projectActivation() ? 'preference' : 'new-tab';
     try {
+      traceProjectImport('reading file');
       const isMidi = /\.(mid|midi)$/i.test(file.name)
         || new TextDecoder().decode(await file.slice(0, 4).arrayBuffer()) === 'MThd';
       if (controller.signal.aborted) return;
@@ -231,6 +233,7 @@ export class AppComponent {
         const { readMidiProjectFile } = await import('./core/ui/midi-file-import');
         const { project, warnings } = await readMidiProjectFile(file, controller.signal);
         if (controller.signal.aborted) return;
+        traceProjectImport('applying MIDI');
         const valid = this.projects.importProject(project, destination());
         const tracks = project.tracks.length;
         this.projectMessage.set(valid ? [`Loaded ${project.name} from MIDI (${tracks} ${tracks === 1 ? 'track' : 'tracks'}).`, ...warnings].join(' ')
@@ -241,17 +244,20 @@ export class AppComponent {
       if (controller.signal.aborted) return;
       const translation = contents.trimStart().startsWith('<')
         ? translateJavaConfig(contents, { name: file.name.replace(/\.xml$/i, '') }) : undefined;
+      traceProjectImport('applying project');
       const valid = this.projects.importProjectJson(translation ? JSON.stringify(translation.project) : contents, destination());
       if (translation?.diagnostics.length) console.info('Java XML translation notes:', translation.diagnostics);
       this.projectMessage.set(valid ? `Loaded ${this.project().name}.${translation?.diagnostics.length
         ? ` ${translation.diagnostics.length} translation notes (see console).` : ''}` : 'That project file is invalid or unsupported.');
     } catch (error) {
       if (controller.signal.aborted) return;
+      reportDesktopFailure(error, false);
       console.warn(`Could not read project file "${file.name}".`, error);
       this.projectMessage.set(error instanceof Error ? `Could not import: ${error.message}` : 'Could not read that project file.');
     } finally {
       this.fileOpen = undefined;
       this.openingProject.set(false);
+      traceProjectImport('finished');
     }
   }
 }

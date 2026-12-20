@@ -6,12 +6,14 @@ import { sectionDurationBeats, sectionTranspose } from '../music/section-context
 import { sectionPhraseBounds } from '../music/phrase-bounds';
 import { applyPhraseGlideEdits, appendPhraseGlideEdit, clipGlideSegments, GLIDE_LANES, overlayGlideSegments, type GlideSegment } from '../music/phrase-glides';
 import { decodePhraseGlideEdits } from './project-glide-decoder';
+import { hasManualPhrase } from '../music/phrase-range-edit';
+import { copyPartSettings, partPatchesEqual, resolvePartTrack, sectionTrackSettingsDifferences } from '../music/part-settings';
 
 export interface ArrangementPhraseSource { readonly sectionId: string; readonly trackId?: string; readonly role?: ArrangedPart; }
 export interface ArrangementPhraseTarget { readonly sectionId: string; readonly trackId: string; }
 export interface ArrangementPhraseCopy { readonly source: ArrangementPhraseSource; readonly target: ArrangementPhraseTarget; }
 
-/** Freeze section-owned sounding material into one section-relative manual replacement. */
+/** Copy effective parameters between generated peers, otherwise freeze sounding material locally. */
 export function copyArrangementPhrase(project: CompositionProject, { source, target }: ArrangementPhraseCopy): CompositionProject {
   const section = project.arrangement.find(section => section.id === source.sectionId);
   const destination = project.arrangement.find(section => section.id === target.sectionId);
@@ -19,6 +21,24 @@ export function copyArrangementPhrase(project: CompositionProject, { source, tar
   if (!section || !destination || !destinationTrack
     || source.sectionId === target.sectionId && source.trackId === target.trackId
     || !source.trackId && !source.role) return project;
+  const sourceTrack = source.trackId ? project.tracks.find(track => track.id === source.trackId) : undefined;
+  if (source.trackId && (!sourceTrack || !shouldGenerateTrackInSection(section, sourceTrack))) return project;
+  const sourceUsesGeneratedPhrase = sourceTrack && section.trackPhrases?.[sourceTrack.id] === undefined
+    && (!hasManualPhrase(sourceTrack) || section.generatedTrackIds?.includes(sourceTrack.id));
+  const targetUsesGeneratedPhrase = destination.trackPhrases?.[destinationTrack.id] === undefined
+    && (!hasManualPhrase(destinationTrack) || destination.generatedTrackIds?.includes(destinationTrack.id));
+  if (sourceTrack?.role === destinationTrack.role && sourceUsesGeneratedPhrase && targetUsesGeneratedPhrase) {
+    const settings = resolvePartTrack(sourceTrack, section, project.melodyGlobal).generatorSettings;
+    const patch = sectionTrackSettingsDifferences(destinationTrack, destination, settings, project.melodyGlobal);
+    if (destination.trackPresence[destinationTrack.id]
+      && partPatchesEqual(destination.trackPartOverrides?.[destinationTrack.id], patch)) return project;
+    const trackPartOverrides = { ...destination.trackPartOverrides };
+    if (Object.keys(patch).length) trackPartOverrides[destinationTrack.id] = copyPartSettings(patch);
+    else delete trackPartOverrides[destinationTrack.id];
+    return { ...project, arrangement: project.arrangement.map(item => item.id === destination.id
+      ? { ...item, trackPresence: { ...item.trackPresence, [destinationTrack.id]: true }, trackPartOverrides }
+      : item) };
+  }
   const tracks = project.tracks.filter(track => (source.trackId ? track.id === source.trackId : track.role === source.role)
     && shouldGenerateTrackInSection(section, track));
   const startBeat = project.arrangement.slice(0, project.arrangement.indexOf(section))

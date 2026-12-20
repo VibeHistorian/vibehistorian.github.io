@@ -15,7 +15,8 @@ import (
 )
 
 // SavePortableProject writes an initial project export when portable mode is active.
-func (a *App) SavePortableProject(name, exportName, projectJSON string) (bool, error) {
+func (a *App) SavePortableProject(name, exportName, projectJSON string) (saved bool, err error) {
+	defer recoverOperation("Portable project export", &saved, &err)
 	if a.portableRoot == "" {
 		return false, nil
 	}

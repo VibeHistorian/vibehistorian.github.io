@@ -9,7 +9,8 @@ import { ARRANGED_PARTS, tracksInRoleOrder } from './part-role';
 import { mapDrumPitch, resolveDrumMapping, type DrumMapping, type DrumSlots } from './drum-instruments';
 import { writeMidi, type MidiEvent } from 'midi-file';
 import { GLIDE_LANES, glideNeutral, glidesByChannel, type PhraseGlides } from './phrase-glides';
-import { MIDI_EXPRESSION_CC, midiGlideEvents, midiGlideValue, PITCH_BEND_SENSITIVITY } from './midi-glides';
+import { DEFAULT_PITCH_GLIDE_RANGE } from './pitch-glide-range';
+import { MIDI_EXPRESSION_CC, midiGlideEvents, midiGlideValue, pitchBendSensitivity } from './midi-glides';
 import { midiVoicingControls } from './track-voicing';
 import { mergeMidiIntervals, midiExportSetup, midiExportVolume, midiSetupTransitions, planMidiRoutes,
   type MidiExportRouting, type MidiRoute } from './midi-export-routing';
@@ -23,6 +24,9 @@ interface PhraseExportTrack {
 interface ExportTrack {
   readonly name: string;
   readonly source?: PhraseExportTrack;
+  readonly channel?: number;
+  readonly roleOrder?: number;
+  readonly drum?: boolean;
 }
 
 export interface MidiExportResult {
@@ -63,11 +67,11 @@ export function generatePhraseMidi(name: string, tempoBpm: number, tracks: reado
 
 export function exportPhraseMidi(name: string, tempoBpm: number, tracks: readonly PhraseExportTrack[],
   drumMapping: DrumMapping = 'general-midi', ppq = DEFAULT_MIDI_PPQ, drumSlots?: DrumSlots,
-  routing: MidiExportRouting = 'project'): MidiExportResult {
+  routing: MidiExportRouting = 'project', pitchGlideRanges?: readonly number[]): MidiExportResult {
   const start = tracks.reduce((start, { notes }) =>
     notes.reduce((minimum, note) => Math.min(minimum, note.startBeat), start), 0);
   return writeExport(name, tracks.map(source => ({ name: source.track.name, source })), start, [{ beat: 0, bpm: tempoBpm }],
-    beat => beat * 60 / tempoBpm, seconds => seconds * tempoBpm / 60, drumMapping, ppq, drumSlots, routing);
+    beat => beat * 60 / tempoBpm, seconds => seconds * tempoBpm / 60, drumMapping, ppq, drumSlots, routing, pitchGlideRanges);
 }
 
 /** Serialize every independent instrument track with its assigned channel and mix controls. */
@@ -81,7 +85,6 @@ export function exportCompositionMidi(project: CompositionProject,
   routing: MidiExportRouting = 'project'): MidiExportResult {
   const timeline = resolveProjectTimeline(project);
   const anySolo = project.tracks.some(track => track.mix.solo);
-  const tracks: ExportTrack[] = [];
   const orderedTracks = tracksInRoleOrder(project.tracks);
   const enabled = orderedTracks.filter(track => mixEnabled(track.mix, anySolo)
     && timeline.notesByTrack[track.id].some(note => note.velocity > 0 && note.durationBeats > 0));
@@ -89,26 +92,53 @@ export function exportCompositionMidi(project: CompositionProject,
   // A zero-level track can retain its notes where it can configure its channel silently.
   const exportedIds = new Set(enabled.filter(track => track.mix.volumePercent > 0 || !soundingChannels.has(track.midiChannel))
     .map(track => track.id));
-  for (const role of ARRANGED_PARTS) {
-    const members = orderedTracks.filter(track => track.role === role);
-    for (const track of members) {
-      const notes = timeline.notesByTrack[track.id];
-      const source = exportedIds.has(track.id)
-        ? { track: withMasterVolume(track, project.masterVolumePercent), notes, glides: timeline.glidesByTrack[track.id] }
-        : undefined;
-      tracks.push({ name: track.name, source });
+  const roleOrder = new Map(ARRANGED_PARTS.map((role, index) => [role, index]));
+  const tracks: ExportTrack[] = orderedTracks.map(track => {
+    const notes = timeline.notesByTrack[track.id];
+    const source = exportedIds.has(track.id)
+      ? { track: withMasterVolume(track, project.masterVolumePercent), notes, glides: timeline.glidesByTrack[track.id] }
+      : undefined;
+    return { name: track.name, source, channel: track.midiChannel, roleOrder: roleOrder.get(track.role)!, drum: track.role === 'drums' };
+  });
+  if ((project.midiExportTrackOrder ?? 'midi-channel') === 'track-role') {
+    for (const role of ARRANGED_PARTS) {
+      const members = orderedTracks.filter(track => track.role === role).length;
+      const count = role === 'drums' && (project.midiCombineDrumTracks ?? true) ? Math.min(members, 1) : members;
+      for (let index = count; index < (project.midiPadding?.[role] ?? 0); index++) {
+        tracks.push({ name: `${role} padding ${index + 1}`, roleOrder: roleOrder.get(role)! });
+      }
     }
-    for (let index = members.length; index < (project.midiPadding?.[role] ?? 0); index++) {
-      tracks.push({ name: `${role} padding ${index + 1}` });
+    tracks.sort((left, right) => left.roleOrder! - right.roleOrder!);
+  } else {
+    if (project.midiExportChannelPadding ?? true) {
+      const audibleChannels = [...new Set(enabled
+        .filter(track => track.role !== 'drums' && track.mix.volumePercent > 0 && (project.masterVolumePercent ?? 100) > 0)
+        .map(track => track.midiChannel))].sort((a, b) => a - b);
+      if (audibleChannels.length > 1) {
+        for (let channel = audibleChannels[0] + 1; channel < audibleChannels.at(-1)!; channel++) {
+          if (channel !== 10 && !audibleChannels.includes(channel)) {
+            tracks.push({ name: `MIDI ch. ${channel} filler`, channel, roleOrder: -1 });
+          }
+        }
+      }
     }
+    tracks.sort((left, right) => {
+      const leftDrum = left.roleOrder === roleOrder.get('drums');
+      const rightDrum = right.roleOrder === roleOrder.get('drums');
+      return Number(leftDrum) - Number(rightDrum)
+        || (left.channel ?? 0) - (right.channel ?? 0)
+        || (left.roleOrder ?? -1) - (right.roleOrder ?? -1);
+    });
   }
   return writeExport(project.name, tracks, timeline.soundingBounds.startBeat, timeline.tempoMap,
-    timeline.beatToSeconds, timeline.secondsToBeat, drumMapping, ppq, resolvedDrumSlots(project), routing);
+    timeline.beatToSeconds, timeline.secondsToBeat, drumMapping, ppq, resolvedDrumSlots(project), routing, project.pitchGlideRanges,
+    project.midiCombineDrumTracks ?? true);
 }
 
 function writeExport(name: string, tracks: readonly ExportTrack[], start: number, tempos: readonly { beat: number; bpm: number }[],
   secondsAt: (beat: number) => number, beatAt: (seconds: number) => number,
-  drumMapping: DrumMapping, ppq: number, drumSlots: DrumSlots | undefined, routing: MidiExportRouting): MidiExportResult {
+  drumMapping: DrumMapping, ppq: number, drumSlots: DrumSlots | undefined, routing: MidiExportRouting,
+  pitchGlideRanges?: readonly number[], combineDrumTracks = false): MidiExportResult {
   if (!validMidiPpq(ppq)) throw new Error('Unsupported MIDI PPQ');
   const sources = tracks.flatMap(({ source }) => source ? [source] : []);
   for (const { glides } of sources) {
@@ -122,7 +152,22 @@ function writeExport(name: string, tracks: readonly ExportTrack[], start: number
   if (tickAt(tempos[0].beat) > 0) tempoEvent(0, tempos[0].bpm);
   for (const tempo of tempos) tempoEvent(tickAt(tempo.beat), tempo.bpm);
 
-  const events = tracks.map(({ name }) => namedTrack(name));
+  const outputTrackIndices: number[] = [];
+  const outputTracks: { name: string }[] = [];
+  let combinedDrumIndex: number | undefined;
+  for (const track of tracks) {
+    if (combineDrumTracks && track.drum) {
+      if (combinedDrumIndex === undefined) {
+        combinedDrumIndex = outputTracks.length;
+        outputTracks.push({ name: 'Drums' });
+      }
+      outputTrackIndices.push(combinedDrumIndex);
+    } else {
+      outputTrackIndices.push(outputTracks.length);
+      outputTracks.push({ name: track.name });
+    }
+  }
+  const events = outputTracks.map(({ name }) => namedTrack(name));
   const drumTracks = sources.filter(({ track, notes, glides }) => track.role === 'drums'
     && (notes.some(note => note.velocity > 0 && note.durationBeats > 0) || glides?.pitch.length || glides?.volume.length));
   const kitPan = drumChannelPan(drumTracks.map(({ track }) => track));
@@ -166,7 +211,7 @@ function writeExport(name: string, tracks: readonly ExportTrack[], start: number
   for (const [channelNumber, group] of plan.byChannel) {
     const channel = channelNumber - 1;
     midiSetupTransitions(group, (tick, { index, setup }, previous) => {
-      const add = events[index];
+      const add = events[outputTrackIndices[index]];
       if (setup.program !== null) {
         add.push({ tick, event: { type: 'programChange', deltaTime: 0, channel, programNumber: setup.program } });
       }
@@ -178,7 +223,7 @@ function writeExport(name: string, tracks: readonly ExportTrack[], start: number
     });
     for (const route of group) {
       for (const { start, end, pitch, velocity } of notesByTrack.get(route.index)!) {
-        events[route.index].push(
+        events[outputTrackIndices[route.index]].push(
           { tick: start, event: { type: 'noteOn', deltaTime: 0, channel, noteNumber: pitch, velocity } },
           { tick: end, event: { type: 'noteOff', deltaTime: 0, channel, noteNumber: pitch, velocity: 0 } },
         );
@@ -188,8 +233,9 @@ function writeExport(name: string, tracks: readonly ExportTrack[], start: number
 
   const glides = glidesByChannel(routes.map(({ track }) => ({ id: track.id, midiChannel: plan.assignments.get(track.id)! })), glidesByTrack);
   for (const [channel, curves] of glides) {
-    const index = Math.min(...plan.byChannel.get(channel)!.map(route => route.index));
-    writeGlides(events[index], channel - 1, curves, tickAt, secondsAt, beatAt);
+    const index = Math.min(...plan.byChannel.get(channel)!.map(route => outputTrackIndices[route.index]));
+    writeGlides(events[index], channel - 1, curves, tickAt, secondsAt, beatAt,
+      pitchGlideRanges?.[channel - 1] ?? DEFAULT_PITCH_GLIDE_RANGE);
   }
 
   const output = [header, ...events].map(trackEvents);
@@ -207,18 +253,19 @@ function addController(events: TimedEvent[], tick: number, channel: number, cont
 }
 
 function writeGlides(events: TimedEvent[], channel: number, curves: PhraseGlides,
-  tickAt: (beat: number) => number, secondsAt: (beat: number) => number, beatAt: (seconds: number) => number): void {
-  if (curves.pitch.length) for (const [controller, value] of PITCH_BEND_SENSITIVITY) {
+  tickAt: (beat: number) => number, secondsAt: (beat: number) => number, beatAt: (seconds: number) => number,
+  pitchRange: number): void {
+  if (curves.pitch.length) for (const [controller, value] of pitchBendSensitivity(pitchRange)) {
     addController(events, 0, channel, controller, value);
   }
   for (const lane of GLIDE_LANES) {
     const segments = curves[lane];
     if (!segments.length) continue;
     const end = segments.at(-1)!.endBeat;
-    const neutral = midiGlideValue(lane, glideNeutral(lane));
+    const neutral = midiGlideValue(lane, glideNeutral(lane), pitchRange);
     const values = new Map<number, number>([[0, neutral]]);
     midiGlideEvents(lane, segments, segments[0].startBeat, end, secondsAt, beatAt,
-      (seconds, value) => values.set(tickAt(beatAt(seconds)), value));
+      (seconds, value) => values.set(tickAt(beatAt(seconds)), value), pitchRange);
     values.set(tickAt(end), neutral);
     for (const [tick, value] of values) {
       if (lane === 'volume') addController(events, tick, channel, MIDI_EXPRESSION_CC, value);

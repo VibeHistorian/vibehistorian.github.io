@@ -15,7 +15,7 @@ import type { ModifierState } from '../../core/ui/modifier-observer';
 import {
   AfterViewInit, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, computed, effect, inject, input, output, signal, untracked, viewChild,
 } from '@angular/core';
-import type { Application as PixiApplication, Color as PixiColor, Container, Graphics as PixiGraphics, Sprite, StrokeStyle } from 'pixi.js';
+import type { Application as PixiApplication, Color as PixiColor, Container, Graphics as PixiGraphics, Sprite, StrokeStyle, Text as PixiText } from 'pixi.js';
 import * as pixi from './score-pixi';
 import { MidiOutputService } from '../../core/audio/midi-output.service';
 import type { PhraseSource } from '../../core/music/phrase';
@@ -24,9 +24,10 @@ import type { ArrangedPart } from '../../core/music/part-role';
 import type { PhraseNote } from '../../core/music/phrase-note';
 import { clipGlideSegments, GLIDE_LANES, glideValueAt, PITCH_GLIDE_SEMITONES, type GlideLane, type GlideSegment, type PhraseGlides } from '../../core/music/phrase-glides';
 import { ScoreGlideLaneComponent, type ScoreGlideReference } from './score-glide-lane.component';
+import type { GlidePen } from './score-glide-pen';
 import {
-  canvasPoint, clampViewport, contentHeight, glideLaneY, harmonicNotePitchBounds, laneHeight, maxVerticalScale, overviewPitchRange, pitchAt,
-  scoreBeat, scoreHeight, scoreX, sectionViewport, VELOCITY_HEIGHT,
+  canvasPoint, clampViewport, COLLAPSED_LANE_HEIGHT, contentHeight, glideLaneY, harmonicNotePitchBounds, laneHeight, maxVerticalScale,
+  overviewPitchRange, pitchAt, scoreBeat, scoreHeight, scoreTimelinePixel, scoreX, sectionViewport,
   type NotePitchBounds, type ScorePitchGeometry, type ScoreTimeGeometry,
 } from './score-geometry';
 import {
@@ -89,7 +90,7 @@ export type ScoreTimeFocus = ScoreSectionFocus | { readonly fullScore: true };
 
 export interface ScoreViewport {
   readonly scale: number;
-  readonly offsetPercent: number;
+  readonly horizontalOffsetPixels: number;
   readonly width: number;
   readonly laneHeight: number;
   readonly verticalOffset: number;
@@ -155,6 +156,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly timelineStartBeat = input(0);
   readonly playheadFlashing = input(false);
   readonly playheadPercent = input.required<number>();
+  readonly playheadBeatsPerFrame = input(0);
   readonly recordingColumnBeat = input<number | null>(null);
   readonly selectedTrackId = input.required<string>();
   readonly hiddenTrackIds = input.required<ReadonlySet<string>>();
@@ -162,6 +164,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly editable = input(false);
   readonly velocityVisible = input(false);
   readonly glideLane = input<GlideLane | null>(null);
+  readonly laneExpanded = input(false);
+  readonly bottomLaneHeight = computed(() => this.velocityVisible() || this.glideLane()
+    ? COLLAPSED_LANE_HEIGHT * (this.laneExpanded() ? 5 : 1) : 0);
   readonly glideCurves = input<PhraseGlides>();
   readonly glideSegments = computed(() => {
     const lane = this.glideLane();
@@ -171,8 +176,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly glideReference = input<ScoreGlideReference | null>(null);
   readonly glideOrigin = input(0);
   readonly glideDisabled = input(false);
+  readonly glidePen = input<GlidePen>();
+  readonly glidePitchRange = input(2);
   readonly glideStroke = output<readonly GlideSegment[]>();
-  readonly laneScaleHeight = VELOCITY_HEIGHT;
   private readonly viewportTime = signal<ScoreTimeGeometry>({ width: 0, horizontalScale: 1, horizontalOffset: 0, totalBeats: 1 });
   readonly glideTime = computed(() => {
     const time = this.viewportTime();
@@ -218,8 +224,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private drumHeight = 0;
   private seekOnsets: { id: string; x: number; beat: number; midi: number; drum: boolean }[] = [];
   private seekDrag: { pointerId: number; x: number; y: number; moved: boolean; beat?: number } | null = null;
-  private drag: (ScoreDrag<ScoreCanvasNote> & { readonly heldAudition: boolean }) | null = null;
-  private box: { x: number; y: number; endX: number; endY: number; pointerId: number; previous: readonly string[]; split?: boolean; delete?: boolean; select?: boolean } | null = null;
+  private drag: (ScoreDrag<ScoreCanvasNote> & { readonly heldAudition: boolean; readonly velocityBarScale?: number }) | null = null;
+  private box: { x: number; y: number; endX: number; endY: number; anchorBeat: number; anchorPitch?: number; pointerId: number; previous: readonly string[]; split?: boolean; delete?: boolean; select?: boolean } | null = null;
   private shape: { mode: 'pitch' | 'velocity'; pointerId: number; notes: Map<string, PhraseNote> } | null = null;
   private readonly touches = new Map<number, { x: number; y: number }>();
   private pinch: { distance: number; x: number; y: number } | null = null;
@@ -285,6 +291,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   readonly sectionFocus = input<ScoreTimeFocus | null>(null);
   readonly noteSelected = output<ScoreCanvasNote>();
   readonly noteTrackSelected = output<ScoreCanvasNote>();
+  readonly superSoloRequested = output<string | null>();
   readonly seekRequested = output<number>();
   readonly viewportChanged = output<ScoreViewport>();
 
@@ -298,6 +305,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private staticSprite?: Sprite;
   private staticTextureLimit = 0;
   private dynamicGraphics?: PixiGraphics;
+  private noteLabels?: Container;
   private guides?: { hover: Sprite; left: Sprite; right: Sprite };
   private pendingDraw: ScoreDraw | null = null;
   private colorClass?: typeof PixiColor;
@@ -344,8 +352,10 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       this.pendingSectionFocus = !editable && this.wasEditable ? null : focus;
       this.lastSectionFocus = focus;
     }
+    const bottomLaneHeight = this.bottomLaneHeight();
+    const preservePitchPosition = editable && this.wasEditable && bottomLaneHeight !== this.lastBottomLaneHeight;
     this.wasEditable = editable;
-    this.velocityVisible();
+    this.lastBottomLaneHeight = bottomLaneHeight;
     this.glideLane();
     this.glideCurves();
     this.glideOrigin();
@@ -373,10 +383,14 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       hiddenTrackIds: this.hiddenTrackIds(),
     };
     this.noteTooltip.set(null); this.timeTooltip.set(null);
-    this.drawStatic();
+    this.drawStatic({ preservePitchPosition });
+  });
+  private readonly editHoldEffect = effect(() => {
+    if (this.editable()) this.endNoteTrackHold();
   });
   private readonly playheadEffect = effect(() => {
     this.playhead = this.playheadPercent();
+    this.playheadBeatsPerFrame();
     this.playheadFlashing();
     this.recordingColumnBeat();
     this.selectedNoteIds();
@@ -387,6 +401,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private app?: PixiApplication;
   private resizeObserver?: ResizeObserver;
   private model?: ScoreCanvasModel;
+  private lastBottomLaneHeight = 0;
   private hitAreas: NoteHitArea[] = [];
   private readonly glideSamples = new WeakMap<ScoreCanvasNote, NoteGlideSamples>();
   private hitAreaBuckets = new Map<number, NoteHitArea[]>();
@@ -407,6 +422,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   private overviewViewport: { horizontalScale: number; horizontalOffset: number; verticalScale: number; verticalOffset: number } | null = null;
   private pendingSectionFocus: ScoreTimeFocus | null = null;
   private pendingEditPitchFocus = false;
+  private noteTrackHold?: { pointerId: number; trackId: string; timer: ReturnType<typeof setTimeout>; active: boolean };
 
   ngAfterViewInit(): void {
     const host = this.rendererHost().nativeElement;
@@ -417,6 +433,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.endNoteTrackHold();
     this.stopModifiers?.();
     if (this.placementDrag || this.drag?.heldAudition) this.auditionRequested.emit('cancel');
     this.destroyed = true;
@@ -462,6 +479,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       this.app = app;
       this.staticGraphics = new pixi.Graphics({ roundPixels: false });
       this.dynamicGraphics = new pixi.Graphics({ roundPixels: false });
+      this.noteLabels = new pixi.Container();
       app.stage.addChild(this.staticGraphics);
       if ('gl' in app.renderer && app.renderer.context.supports.msaa) {
         const gl = app.renderer.gl;
@@ -483,7 +501,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         return guide;
       };
       this.guides = { hover: makeGuide(), left: makeGuide(), right: makeGuide() };
-      app.stage.addChild(this.guides.hover, this.guides.left, this.guides.right, this.dynamicGraphics);
+      app.stage.addChild(this.guides.hover, this.guides.left, this.guides.right, this.dynamicGraphics, this.noteLabels);
       const canvas = app.canvas;
       // Pixi creates this element outside Angular's scoped template styles.
       // Absolute positioning prevents its backing size from growing the grid.
@@ -560,6 +578,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
 
   private updateViewport(): void {
     Object.assign(this, clampViewport(this.timeGeometry, this.pitchGeometry));
+    this.syncBoxToViewport();
     const horizontalScroll = this.horizontalScroll()?.nativeElement;
     const horizontalContent = this.horizontalContent()?.nativeElement;
     const verticalScroll = this.verticalScroll()?.nativeElement;
@@ -578,9 +597,17 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       verticalContent.style.height = `${scrollable ? viewportHeight + overflow : Math.floor(viewportHeight)}px`;
       verticalScroll.scrollTop = this.verticalOffset;
     }
-    this.viewportChanged.emit({ scale: this.horizontalScale, offsetPercent: this.horizontalOffset * 100,
+    this.publishViewport();
+  }
+
+  private publishViewport(): void {
+    this.viewportChanged.emit({ scale: this.horizontalScale, horizontalOffsetPixels: this.horizontalOffsetPixels,
       width: this.width, laneHeight: this.laneHeight, verticalOffset: this.verticalOffset, scoreHeight: this.scoreHeight });
     if (this.glideLane()) this.viewportTime.set(this.timeGeometry);
+  }
+
+  private get horizontalOffsetPixels(): number {
+    return Math.round(this.horizontalOffset * (this.width * this.horizontalScale));
   }
 
   private get timeGeometry(): ScoreTimeGeometry {
@@ -589,7 +616,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
   }
 
   private get pitchGeometry(): ScorePitchGeometry {
-    return { height: this.height, velocityVisible: this.velocityVisible(), harmonicHeight: this.harmonicHeight,
+    return { height: this.height, bottomLaneHeight: this.bottomLaneHeight(), harmonicHeight: this.harmonicHeight,
       drumHeight: this.drumHeight, pitchMin: this.pitchMin, pitchMax: this.pitchMax,
       verticalScale: this.verticalScale, verticalOffset: this.verticalOffset };
   }
@@ -611,14 +638,56 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     const offset = (this.horizontalScroll()?.nativeElement.scrollLeft ?? 0) / Math.max(1, this.width * this.horizontalScale);
     if (Math.abs(offset - this.horizontalOffset) * this.width * this.horizontalScale < 1) return;
     this.horizontalOffset = offset;
-    this.drawStatic();
+    this.drawStatic({ horizontalScroll: true });
   }
 
   onVerticalScroll(): void {
     const offset = this.verticalScroll()?.nativeElement.scrollTop ?? 0;
     if (Math.abs(offset - this.verticalOffset) < 1) return;
     this.verticalOffset = offset;
+    this.syncBoxToViewport();
     this.drawStatic();
+  }
+
+  private syncBoxToViewport(): void {
+    if (!this.box) return;
+    this.box.x = this.scoreX(this.box.anchorBeat);
+    if (this.box.anchorPitch !== undefined) this.box.y = this.box.anchorPitch * this.laneHeight - this.verticalOffset;
+  }
+
+  private boxSelectionNoteIds(box: NonNullable<typeof this.box>): string[] {
+    const selected = new Set(boxNoteIds(this.hitAreas, box, { x: box.endX, y: box.endY }));
+    const model = this.model;
+    if (!model) return [...selected];
+    const left = Math.min(box.x, box.endX);
+    const right = Math.max(box.x, box.endX);
+    const top = Math.min(box.y, box.endY);
+    const bottom = Math.max(box.y, box.endY);
+    // Visible hit areas already account for clipping and pitch bends. Only
+    // reconstruct hits for the part of a drag scrolled outside the viewport.
+    const anchorInside = box.anchorPitch === undefined || box.y >= 0 && box.y < this.harmonicHeight;
+    if (left >= 0 && right <= this.width && top >= 0 && bottom <= this.scoreHeight && anchorInside) return [...selected];
+    const visible = new Set(model.tracks.flatMap(track => track.trackIds ?? [track.id]));
+    const geometry = this.timeGeometry;
+    const beatWidth = geometry.width * geometry.horizontalScale / Math.max(1, geometry.totalBeats);
+    const pitchHeight = this.laneHeight;
+    const drumHeight = this.drumHeight / Math.max(1, this.drumRows.length);
+    const drumIndices = new Map(this.drumRows.map((row, index) => [row.trackId, index]));
+    for (const note of model.notes) {
+      if (selected.has(note.id) || model.hiddenTrackIds.has(note.part) || !visible.has(note.part)) continue;
+      const drum = note.color === 'drums';
+      const drumIndex = drumIndices.get(note.part);
+      if (drum && drumIndex === undefined) continue;
+      const x = scoreX(note.startBeat, geometry);
+      const noteWidth = Math.max(3, note.durationBeats * beatWidth);
+      if (x + noteWidth + 2 < left || x - 1 > right) continue;
+      const centerY = drum ? this.harmonicHeight + (drumIndex! + 0.5) * drumHeight
+        : (this.pitchMax - note.midi + 0.5) * pitchHeight - this.verticalOffset;
+      if (x + noteWidth >= 0 && x <= this.width && (drum || centerY >= 0 && centerY < this.harmonicHeight)) continue;
+      const hitHalfHeight = Math.max(3, (drum ? drumHeight : pitchHeight) * 0.375);
+      if (centerY + hitHalfHeight >= top && centerY - hitHalfHeight <= bottom) selected.add(note.id);
+    }
+    return [...selected];
   }
 
   private scoreX(beat: number): number {
@@ -684,6 +753,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
     this.hoverX = Math.min(this.width, Math.max(0, (event.clientX - bounds.left) * this.width / Math.max(1, bounds.width)));
     const y = (event.clientY - bounds.top) * this.height / Math.max(1, bounds.height);
+    this.syncBoxToViewport();
     if (this.drag && this.drag.pointerId === event.pointerId
       && (!this.drag.timeScale || this.drag.currentPointer || event.clientX !== this.drag.x)) {
       const drag = this.drag;
@@ -699,7 +769,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       const snapSelectionEdge = scale && !event.shiftKey
         ? (beat: number) => this.snapBeatNearNotes(beat, this.scoreX(beat), y, scale.selectedIds)
         : undefined;
-      drag.preview = previewScoreDrag(drag, { x: dx, y: dy }, {
+      drag.preview = previewScoreDrag(drag, { x: dx, y: dy * (drag.velocityBarScale ?? 1) }, {
         time: this.timeGeometry, laneHeight: this.laneHeight, snapBeats: this.snapBeats(),
         shiftKey: this.preferences.matchesModifiers('freeGrid', drag.duplicate ? event : effectModifiers),
         retainPitch: drag.duplicate ? !!(event.ctrlKey || event.metaKey) : this.preferences.matchesModifiers('retainPitch', effectModifiers),
@@ -887,12 +957,21 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
     if (this.placementDrag) return;
     if (event.button === 0) this.suppressClick = false;
+    if (!this.editable() && this.preferences.matchesShortcut('selectScoreNoteTrack', event)) {
+      const area = this.hitAreaAt(event);
+      if (area) {
+        event.preventDefault();
+        this.suppressClick = true;
+        this.noteTrackSelected.emit(area.note);
+        this.beginNoteTrackHold(event, area.note.part);
+      }
+      return;
+    }
     if (event.button === 1) {
       event.preventDefault();
       if (!this.editable()) {
         const area = this.hitAreaAt(event);
         if (area && this.preferences.matchesShortcut('editScoreNote', event)) this.noteSelected.emit(area.note);
-        else if (area && this.preferences.matchesShortcut('selectScoreNoteTrack', event)) this.noteTrackSelected.emit(area.note);
         return;
       }
     }
@@ -949,7 +1028,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     const trimEnd = leftDrag && edge === 'duration';
     const velocity = velocityBar || matches('dragVelocity');
     if (matches('boxSelect') || matches('boxExtend') || (area && (matches('splitNote') || matches('deleteNote')))) {
-      this.box = { x, y, endX: x, endY: y, pointerId: event.pointerId, previous: matches('boxExtend') ? this.selectedNoteIds() : [], split: matches('splitNote'), delete: matches('deleteNote'), select: matches('boxSelect') || matches('boxExtend') };
+      this.box = { x, y, endX: x, endY: y, anchorBeat: scoreBeat(x, this.timeGeometry),
+        anchorPitch: y < this.harmonicHeight ? (y + this.verticalOffset) / this.laneHeight : undefined,
+        pointerId: event.pointerId, previous: matches('boxExtend') ? this.selectedNoteIds() : [], split: matches('splitNote'), delete: matches('deleteNote'), select: matches('boxSelect') || matches('boxExtend') };
     } else if (!area && (matches('addNote') || matches('addNoteFree')) && !matches('shapePitch')) {
       const position = this.placementAt(event);
       if (!position) return;
@@ -973,8 +1054,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       const gestureModifiers = gesture ? this.preferences.shortcuts()[gesture].find(b => b.kind === 'mouse'
         && (!b.ctrl || event.ctrlKey || event.metaKey) && (!b.shift || event.shiftKey) && (!b.alt || event.altKey)) : undefined;
       const heldAudition = leftDrag && event.pointerType !== 'touch';
+      const velocityBarScale = velocityBar ? COLLAPSED_LANE_HEIGHT / this.bottomLaneHeight() : undefined;
       this.drag = { note: area.note, x: event.clientX, y: event.clientY, pointerId: event.pointerId,
-        current: area.note, mode, originals, preview: originals, gestureModifiers, timeScale, velocityAnchor, heldAudition,
+        current: area.note, mode, originals, preview: originals, gestureModifiers, timeScale, velocityAnchor, velocityBarScale, heldAudition,
         duplicate: !timeScale && matches('duplicateNotes'), lockPitch: area.note.color === 'drums' };
       this.auditionRequested.emit({ notes: originals, held: heldAudition });
       this.lastAudition = performance.now();
@@ -985,7 +1067,37 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     this.requestDraw();
   };
 
+  private beginNoteTrackHold(event: PointerEvent, trackId: string): void {
+    this.endNoteTrackHold();
+    const hold = { pointerId: event.pointerId, trackId, active: false, timer: setTimeout(() => {
+      if (this.noteTrackHold !== hold) return;
+      hold.active = true;
+      this.superSoloRequested.emit(trackId);
+    }, 500) };
+    this.noteTrackHold = hold;
+    globalThis.addEventListener?.('pointerup', this.onGlobalPointerUp);
+    globalThis.addEventListener?.('pointercancel', this.onGlobalPointerUp);
+    globalThis.addEventListener?.('blur', this.onGlobalPointerBlur);
+  }
+
+  private endNoteTrackHold(): void {
+    const hold = this.noteTrackHold;
+    if (!hold) return;
+    clearTimeout(hold.timer);
+    this.noteTrackHold = undefined;
+    globalThis.removeEventListener?.('pointerup', this.onGlobalPointerUp);
+    globalThis.removeEventListener?.('pointercancel', this.onGlobalPointerUp);
+    globalThis.removeEventListener?.('blur', this.onGlobalPointerBlur);
+    if (hold.active) this.superSoloRequested.emit(null);
+  }
+
+  private readonly onGlobalPointerUp = (event: PointerEvent): void => {
+    if (this.noteTrackHold?.pointerId === event.pointerId) this.endNoteTrackHold();
+  };
+  private readonly onGlobalPointerBlur = (): void => this.endNoteTrackHold();
+
   private readonly onPointerUp = (event: PointerEvent): void => {
+    this.syncBoxToViewport();
     const placement = this.placementDrag;
     if (placement?.pointerId === event.pointerId && event.button === 0) {
       this.updatePlacementDrag(placement, event.clientX, event);
@@ -1034,8 +1146,13 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
           this.splitRequested.emit({ id: area.note.id, beat: grid ? Math.round(beat / grid) * grid : beat });
         } else if (box.delete) this.deleteRequested.emit(area.note.id);
       } else if (box.select) {
-        const ids = boxNoteIds(this.hitAreas, box, { x: box.endX, y: box.endY });
-        this.selectionChanged.emit([...new Set([...box.previous, ...ids])]);
+        const ids = this.boxSelectionNoteIds(box);
+        const previous = new Set(box.previous);
+        const selectedByBox = new Set(ids);
+        const removesSelection = ids.length > 0 && ids.every(id => previous.has(id));
+        this.selectionChanged.emit(removesSelection
+          ? box.previous.filter(id => !selectedByBox.has(id))
+          : [...new Set([...box.previous, ...ids])]);
       }
     }
     if (this.drag?.pointerId === event.pointerId && (this.drag.timeScale || this.drag.velocityAnchor !== undefined)) this.onPointerMove(event);
@@ -1184,7 +1301,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     this.height = height;
     if (this.guides) for (const guide of Object.values(this.guides)) guide.height = height;
     this.app?.renderer.resize(width, height);
-    this.drawStatic(true);
+    this.drawStatic({ preservePitchPosition: true });
   }
 
   private hoverDragZone(area: NoteHitArea, x: number, event: MouseEvent): 'start' | 'move' | 'duration' | 'velocity' {
@@ -1235,67 +1352,9 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     }
   }
 
-  private drawStatic(preservePitchPosition = false): void {
-    this.noteTooltip.set(null); this.timeTooltip.set(null);
-    this.placementPreview = null;
-    const model = this.model;
-    if (!model || !this.app || this.width <= 0 || this.height <= 0) return;
-    const notesGraphics = this.staticGraphics;
-    const Color = this.colorClass;
-    if (!notesGraphics || !Color) return;
-    this.syncRecordingLayer(this.app.stage, notesGraphics);
-    let graphics = this.recordingLayer?.grid ?? notesGraphics;
-    graphics.clear();
-    this.hitAreas = [];
-    this.seekOnsets = [];
-    this.hoveredNote = null;
-    this.hitAreaBuckets.clear();
-    const { tracks, notes, sections, selectedTrackId, hiddenTrackIds } = model;
-    const totalBeats = Math.max(1, model.totalBeats);
-    const focus = this.pendingSectionFocus;
-    if (focus) {
-      this.pendingSectionFocus = null;
-      if ('fullScore' in focus) {
-        this.horizontalScale = 1;
-        this.horizontalOffset = 0;
-      } else {
-        const origin = model.timelineStartBeat ?? 0;
-        Object.assign(this, sectionViewport(focus.startBeat - origin, focus.endBeat - origin, totalBeats));
-      }
-    }
-    const scoreHeight = this.scoreHeight;
+  private updatePitchLayout({ tracks, notes, hiddenTrackIds }: ScoreCanvasModel,
+    ghosts: readonly ScoreCanvasNote[], scoreHeight: number, preservePitchPosition: boolean): void {
     const previousLaneHeight = this.laneHeight;
-    this.hitColumnCount = Math.max(1, Math.ceil(this.width / HIT_BUCKET_WIDTH));
-    const rootStyle = getComputedStyle(document.documentElement);
-    const colorCache = new Map<string, { value: number; alpha: number }>();
-    const color = (name: string): { value: number; alpha: number } => {
-      const cached = colorCache.get(name);
-      if (cached) return cached;
-      const parsed = new Color(rootStyle.getPropertyValue(name).trim() || '#000000');
-      const value = { value: parsed.toNumber(), alpha: parsed.alpha };
-      colorCache.set(name, value);
-      return value;
-    };
-    const fill = (x: number, y: number, width: number, height: number, name: string, alpha = 1): void => {
-      const bottom = Math.min(scoreHeight, y + height);
-      y = Math.max(0, y);
-      height = bottom - y;
-      if (width <= 0 || height <= 0) return;
-      const parsed = color(name);
-      graphics.rect(x, y, width, height).fill({ color: parsed.value, alpha: parsed.alpha * alpha });
-    };
-    const line = (x1: number, y1: number, x2: number, y2: number, name: string, alpha = 1): void => {
-      const parsed = color(name);
-      // Match a centered, one-CSS-pixel butt-cap stroke without constructing
-      // and triangulating a stroked path for each axis-aligned grid line.
-      if (x1 === x2) graphics.rect(x1 - 0.5, Math.min(y1, y2), 1, Math.abs(y2 - y1))
-        .fill({ color: parsed.value, alpha: parsed.alpha * alpha });
-      else graphics.rect(Math.min(x1, x2), y1 - 0.5, Math.abs(x2 - x1), 1)
-        .fill({ color: parsed.value, alpha: parsed.alpha * alpha });
-    };
-
-    graphics.rect(0, 0, this.width, this.height).fill({ color: color('--surface-score').value });
-    const ghosts = this.editable() ? this.ghostNotes() : [];
     const visibleNotes = notes.filter(note => !hiddenTrackIds.has(note.part));
     const { notePitchMin, notePitchMax } = (this.editable() ? null : this.overviewNotePitchBounds())
       ?? harmonicNotePitchBounds(visibleNotes);
@@ -1351,37 +1410,110 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       this.verticalOffset = (this.pitchMax - (high + low) / 2 + 0.5) * this.laneHeight - this.harmonicHeight / 2;
       this.updateViewport();
     }
-    const rows: { midi: number; label: string; tooltip?: string; y: number; height: number; drum: boolean; black: boolean; inScale: boolean }[] = [];
+  }
+
+  private drawStatic({ preservePitchPosition = false, horizontalScroll = false } = {}): void {
+    this.noteTooltip.set(null); this.timeTooltip.set(null);
+    this.placementPreview = null;
+    const model = this.model;
+    if (!model || !this.app || this.width <= 0 || this.height <= 0) return;
+    const notesGraphics = this.staticGraphics;
+    const Color = this.colorClass;
+    if (!notesGraphics || !Color) return;
+    this.noteLabels?.removeChildren().forEach(child => child.destroy({ children: true }));
+    this.syncRecordingLayer(this.app.stage, notesGraphics);
+    let graphics = this.recordingLayer?.grid ?? notesGraphics;
+    graphics.clear();
+    this.hitAreas = [];
+    this.seekOnsets = [];
+    this.hoveredNote = null;
+    this.hitAreaBuckets.clear();
+    const { tracks, notes, sections, selectedTrackId, hiddenTrackIds } = model;
+    const totalBeats = Math.max(1, model.totalBeats);
+    const focus = this.pendingSectionFocus;
+    if (focus) {
+      this.pendingSectionFocus = null;
+      if ('fullScore' in focus) {
+        this.horizontalScale = 1;
+        this.horizontalOffset = 0;
+      } else {
+        const origin = model.timelineStartBeat ?? 0;
+        Object.assign(this, sectionViewport(focus.startBeat - origin, focus.endBeat - origin, totalBeats));
+      }
+    }
+    const scoreHeight = this.scoreHeight;
+    this.hitColumnCount = Math.max(1, Math.ceil(this.width / HIT_BUCKET_WIDTH));
+    const rootStyle = getComputedStyle(document.documentElement);
+    const colorCache = new Map<string, { value: number; alpha: number }>();
+    const color = (name: string): { value: number; alpha: number } => {
+      const cached = colorCache.get(name);
+      if (cached) return cached;
+      const parsed = new Color(rootStyle.getPropertyValue(name).trim() || '#000000');
+      const value = { value: parsed.toNumber(), alpha: parsed.alpha };
+      colorCache.set(name, value);
+      return value;
+    };
+    const fill = (x: number, y: number, width: number, height: number, name: string, alpha = 1): void => {
+      const bottom = Math.min(scoreHeight, y + height);
+      y = Math.max(0, y);
+      height = bottom - y;
+      if (width <= 0 || height <= 0) return;
+      const parsed = color(name);
+      graphics.rect(x, y, width, height).fill({ color: parsed.value, alpha: parsed.alpha * alpha });
+    };
+    const line = (x1: number, y1: number, x2: number, y2: number, name: string, alpha = 1): void => {
+      const parsed = color(name);
+      // Match a centered, one-CSS-pixel butt-cap stroke without constructing
+      // and triangulating a stroked path for each axis-aligned grid line.
+      if (x1 === x2) graphics.rect(x1 - 0.5, Math.min(y1, y2), 1, Math.abs(y2 - y1))
+        .fill({ color: parsed.value, alpha: parsed.alpha * alpha });
+      else graphics.rect(Math.min(x1, x2), y1 - 0.5, Math.abs(x2 - x1), 1)
+        .fill({ color: parsed.value, alpha: parsed.alpha * alpha });
+    };
+
+    graphics.rect(0, 0, this.width, this.height).fill({ color: color('--surface-score').value });
+    const ghosts = this.editable() ? this.ghostNotes() : [];
+    // Native scrolling already positioned the thumb. Keep the existing pitch layout.
+    const reusePitchLayout = horizontalScroll && !focus && !this.pendingEditPitchFocus;
+    if (reusePitchLayout) {
+      this.horizontalOffset = Math.min(1 - 1 / this.horizontalScale, Math.max(0, this.horizontalOffset));
+      this.syncBoxToViewport();
+      this.publishViewport();
+    } else {
+      this.updatePitchLayout(model, ghosts, scoreHeight, preservePitchPosition);
+    }
+    const rows: (ReturnType<typeof this.gutterRows>)[number][] | undefined = reusePitchLayout ? undefined : [];
     for (let midi = this.pitchMax; midi >= this.pitchMin && this.harmonicHeight > 0; midi--) {
       const y = (this.pitchMax - midi) * this.laneHeight - this.verticalOffset;
       if (y + this.laneHeight <= 0 || y >= this.harmonicHeight) continue;
       const black = [1, 3, 6, 8, 10].includes(midi % 12);
       const h = Math.min(this.harmonicHeight, y + this.laneHeight) - Math.max(0, y);
-      fill(0, y, this.width, h, black && !this.scaleColoringActive() ? '--score-pitch-band' : '--score-row-even');
+      fill(0, y, this.width, h, black ? '--score-pitch-band' : '--score-row-even');
       // Shade blocked pitches before drawing pitch and time grid subdivisions.
-      if (this.scaleColoringActive() && !this.inScale(midi)) fill(0, Math.max(0, y), this.width, h, '--score-out-of-scale');
-      if (this.inScale(midi)) fill(0, Math.max(0, y), this.width, h, '--score-in-scale');
+      const inScale = this.inScale(midi);
+      if (this.scaleColoringActive() && !inScale) fill(0, Math.max(0, y), this.width, h, '--score-out-of-scale');
       if (midi % 12 !== 11) line(0, Math.max(0, y), this.width, Math.max(0, y), '--grid-subdivision');
-      rows.push({ midi, label: midi % 12 === 0 ? `C${Math.floor(midi / 12) - 1}` : '', y: Math.max(0, y), height: h, drum: false, black, inScale: this.inScale(midi) });
+      rows?.push({ midi, label: midi % 12 === 0 ? `C${Math.floor(midi / 12) - 1}` : '', y: Math.max(0, y), height: h, drum: false, black, inScale });
     }
     const drumRowHeight = this.drumHeight / Math.max(1, this.drumPitches.length);
     this.drumRows.forEach(({ midi, label }, index) => {
       const y = this.harmonicHeight + index * drumRowHeight;
       fill(0, y, this.width, drumRowHeight, index % 2 ? '--score-row-odd' : '--score-row-even');
       line(0, y, this.width, y, '--border-subtle');
-      rows.push({ midi, label, tooltip: this.midi.drumLabel(midi, this.drumSlots()), y, height: drumRowHeight, drum: true, black: false, inScale: false });
+      rows?.push({ midi, label, tooltip: this.midi.drumLabel(midi, this.drumSlots()), y, height: drumRowHeight, drum: true, black: false, inScale: false });
     });
     if (this.drumHeight > 0) line(0, this.harmonicHeight + 0.5, this.width, this.harmonicHeight + 0.5, '--border-strong');
     // Horizontal panning changes note geometry but leaves the pitch gutter
     // unchanged. Retain its signal value so Angular can skip those DOM updates.
     const previousRows = untracked(this.gutterRows);
-    if (previousRows.length !== rows.length || rows.some((row, index) => {
+    if (rows && (previousRows.length !== rows.length || rows.some((row, index) => {
       const previous = previousRows[index];
       return row.midi !== previous.midi || row.label !== previous.label || row.tooltip !== previous.tooltip
         || row.y !== previous.y || row.height !== previous.height || row.drum !== previous.drum
         || row.black !== previous.black || row.inScale !== previous.inScale;
-    })) this.gutterRows.set(rows);
-    const beatWidth = this.width * this.horizontalScale / totalBeats;
+    }))) this.gutterRows.set(rows);
+    const timelineWidth = this.width * this.horizontalScale;
+    const beatWidth = timelineWidth / totalBeats;
     // Reveal successively finer divisions only when they have room in CSS
     // pixels. At overview scale, continue thinning beyond individual bars.
     let gridStep = this.editable() ? this.snapBeats() * 4 : 1;
@@ -1390,11 +1522,13 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     // subdivision threshold. Keep a faint floor for orientation at song scale.
     const timeGridAlpha = Math.max(0.22, Math.min(1, Math.sqrt(beatWidth / (MIN_TIME_GRID_SPACING * 4))));
     const origin = model.timelineStartBeat ?? 0;
+    const scrollPixels = this.horizontalOffsetPixels;
+    const gridX = (beat: number): number => scoreTimelinePixel(beat, origin, totalBeats, timelineWidth) - scrollPixels + 0.5;
     const firstStep = Math.ceil((origin + this.horizontalOffset * totalBeats) * 4 / gridStep) * gridStep;
     const lastStep = Math.min((origin + totalBeats) * 4, Math.ceil((origin + (this.horizontalOffset + 1 / this.horizontalScale) * totalBeats) * 4));
     for (let sixteenth = firstStep; sixteenth <= lastStep; sixteenth += gridStep) {
-      const x = Math.floor(this.scoreX(sixteenth / 4)) + 0.5;
       const beat = sixteenth / 4;
+      const x = gridX(beat);
       const gridColor = sixteenth % 16 === 0 ? '--grid-measure'
         : sixteenth % 4 === 0 ? '--grid-beat'
           : sixteenth % 2 === 0 ? '--grid-eighth' : '--grid-step';
@@ -1402,12 +1536,12 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       if (beat === origin + totalBeats) break;
     }
     for (const section of sections) {
-      const x = Math.floor(this.scoreX(section.startBeat)) + 0.5;
+      const x = gridX(section.startBeat);
       if (x < 0 || x > this.width) continue;
       line(x, 0, x, scoreHeight, '--grid-measure', timeGridAlpha);
     }
     if (this.preferences.scoreChordGrid()) for (const boundary of this.chordBoundaries()) {
-      const x = Math.floor(this.scoreX(boundary.beat)) + 0.5;
+      const x = gridX(boundary.beat);
       if (x < 0 || x > this.width) continue;
       const tint = new Color(`hsl(${boundary.hue} ${rootStyle.getPropertyValue('--chordlet-foreground-tone').trim()})`);
       graphics.rect(x - 0.5, 0, 1, scoreHeight).fill({ color: tint.toNumber(), alpha: tint.alpha * 0.175 });
@@ -1416,7 +1550,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     // Use absolute MIDI octaves so brightness stays consistent while zooming or scrolling.
     const resolution = this.app.renderer?.resolution ?? 1;
     const octaveLineHeight = Math.max(1, Math.round(resolution)) / resolution;
-    const octaveLines: { midi: number; y: number; height: number; opacity: number }[] = [];
+    const octaveLines: (ReturnType<typeof this.octaveLines>)[number][] | undefined = reusePitchLayout ? undefined : [];
     for (let midi = 12; midi <= 120; midi += 12) {
       const y = (this.pitchMax - midi + 1) * this.laneHeight - this.verticalOffset;
       if (midi <= this.pitchMin || midi > this.pitchMax || y <= 0 || y >= this.harmonicHeight) continue;
@@ -1426,14 +1560,14 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       if (height <= 0) continue;
       const opacity = 0.1 + 0.4 * midi / 120;
       fill(0, top, this.width, height, '--score-octave-line', opacity);
-      octaveLines.push({ midi, y: top, height, opacity });
+      octaveLines?.push({ midi, y: top, height, opacity });
     }
     const previousLines = untracked(this.octaveLines);
-    if (previousLines.length !== octaveLines.length || octaveLines.some((line, index) => {
+    if (octaveLines && (previousLines.length !== octaveLines.length || octaveLines.some((line, index) => {
       const previous = previousLines[index];
       return line.midi !== previous.midi || line.y !== previous.y
         || line.height !== previous.height || line.opacity !== previous.opacity;
-    })) this.octaveLines.set(octaveLines);
+    }))) this.octaveLines.set(octaveLines);
     line(0, scoreHeight + 0.5, this.width, scoreHeight + 0.5, '--border-default');
     line(0, 0.5, this.width, 0.5, '--border-default');
     line(0.5, 0, 0.5, this.height, '--border-default');
@@ -1446,6 +1580,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
     const trackIndexes = new Map(tracks.flatMap((track, index) => (track.trackIds ?? [track.id]).map(id => [id, index] as const)));
     const editable = this.editable();
     const velocityVisible = this.velocityVisible();
+    const bottomLaneHeight = this.bottomLaneHeight();
     const activeGlide = this.glideLane();
     const glideCurves = this.glideCurves();
     if (editable && velocityVisible && glideCurves && (glideCurves.pitch.length || glideCurves.volume.length)) {
@@ -1459,8 +1594,8 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         const visible = clipGlideSegments(glideCurves[lane], start, end);
         if (!visible.length) continue;
         for (const segment of visible) {
-          graphics.moveTo(scoreX(segment.startBeat + origin, geometry), scoreHeight + glideLaneY(lane, segment.startValue))
-            .lineTo(scoreX(segment.endBeat + origin, geometry), scoreHeight + glideLaneY(lane, segment.endValue));
+          graphics.moveTo(scoreX(segment.startBeat + origin, geometry), scoreHeight + glideLaneY(lane, segment.startValue, bottomLaneHeight, this.glidePitchRange()))
+            .lineTo(scoreX(segment.endBeat + origin, geometry), scoreHeight + glideLaneY(lane, segment.endValue, bottomLaneHeight, this.glidePitchRange()));
         }
         const ghost = color(lane === 'pitch' ? '--pitch-glide-color' : '--volume-glide-color');
         graphics.stroke({ color: ghost.value, alpha: ghost.alpha * LANE_GHOST_ALPHA, width: 1 });
@@ -1572,9 +1707,24 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
           shape.fill({ color: parsed.value, alpha: fillOpacity * parsed.alpha })
             .stroke(outline);
         }
+        if (editable && noteWidth > 5 && this.noteLabels) {
+          const labelText = `${['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'][note.midi % 12]}${Math.floor(note.midi / 12) - 1}`;
+          const fontSize = Math.min(9, Math.max(5, noteHeight - 1));
+          const label = new pixi.Text({ text: labelText, style: { fontFamily: 'monospace', fontSize, fill: '#f4fbff' } }) as PixiText;
+          label.x = x + 3;
+          label.y = y + (noteHeight - label.height) / 2;
+          label.alpha = 0.9;
+          if (label.width + 3 > noteWidth || label.height > noteHeight) {
+            const clip = new pixi.Graphics();
+            clip.rect(x, y, noteWidth, noteHeight).fill(0xffffff);
+            label.mask = clip;
+            this.noteLabels.addChild(clip);
+          }
+          this.noteLabels.addChild(label);
+        }
       }
       if (velocityVisible && (!activeGlide || editable)) {
-        const velocityHeight = Math.max(2, note.velocity / 127 * VELOCITY_HEIGHT);
+        const velocityHeight = Math.max(2, note.velocity / 127 * bottomLaneHeight);
         const velocityAlpha = activeGlide ? LANE_GHOST_ALPHA * (selected ? 1 : 0.6) : selected ? 0.9 : 0.32 * 0.8;
         graphics.rect(x, this.height - velocityHeight, activeGlide ? 1 : 2, velocityHeight)
           .fill({ color: parsedNote.value, alpha: velocityAlpha * parsedNote.alpha });
@@ -1679,18 +1829,26 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
       }
     }
 
-    const x = (this.playhead / 100 - this.horizontalOffset) * this.width * this.horizontalScale;
+    const scaledWidth = this.width * this.horizontalScale;
+    const x = (this.playhead / 100 - this.horizontalOffset) * scaledWidth;
     left.visible = x >= 0 && x <= this.width;
     if (!left.visible) {
       right.visible = false;
       return;
     }
     const position = Math.min(this.width - 1, x);
-    left.x = Math.floor(position);
-    const fraction = position - left.x;
     const flashing = this.playheadFlashing();
     const opacity = flashing ? 1 : alpha;
     left.tint = flashing ? flash : accent;
+    const pixelsPerBeat = scaledWidth / Math.max(1, this.model?.totalBeats ?? 1);
+    if (this.playheadBeatsPerFrame() * pixelsPerBeat >= 1) {
+      left.x = Math.round(position);
+      left.alpha = opacity;
+      right.visible = false;
+      return;
+    }
+    left.x = Math.floor(position);
+    const fraction = position - left.x;
     // Split intensity across adjacent columns, preserving the original gamma correction.
     left.alpha = opacity * Math.pow(1 - fraction, 1 / 2.2);
     right.visible = fraction > 0;
@@ -1753,7 +1911,7 @@ export class ScoreCanvasComponent implements AfterViewInit, OnDestroy {
         graphics.roundRect(this.scoreX(note.startBeat), centerY + noteHeight / 2 - accentHeight, Math.max(3, note.durationBeats / (this.model?.totalBeats ?? 1) * this.width * this.horizontalScale), accentHeight, Math.min(3, accentHeight / 2))
           .fill({ color: accent, alpha: 0.9 });
         if (this.velocityVisible() && !this.glideLane()) {
-          const velocityHeight = note.velocity / 127 * (VELOCITY_HEIGHT - 6);
+          const velocityHeight = note.velocity / 127 * (this.bottomLaneHeight() - 6);
           graphics.rect(this.scoreX(note.startBeat), this.height - velocityHeight, 3, velocityHeight)
             .fill({ color: accent, alpha: 0.9 });
         }

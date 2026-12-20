@@ -6,12 +6,17 @@ import type { TrackGenerationPolicies, InstrumentGenerationPolicy } from '../mus
 import type { ArrangementSection } from './arrangement.model';
 import type { CompositionTrack } from './track.model';
 
-export const PROJECT_SCHEMA_VERSION = 16;
+export const PROJECT_SCHEMA_VERSION = 17;
 
 export interface CompositionProject {
   readonly drumSlots?: import('../music/drum-instruments').DrumSlots;
   readonly humanization?: { readonly timingBeats: number; readonly durationBeats: number };
   readonly midiPadding?: Readonly<Partial<Record<ArrangedPart, number>>>;
+  readonly midiExportTrackOrder?: 'midi-channel' | 'track-role';
+  readonly midiExportChannelPadding?: boolean;
+  readonly midiCombineDrumTracks?: boolean;
+  readonly defaultPitchGlideRange: number;
+  readonly pitchGlideRanges: readonly number[];
   readonly harmonySettings?: import('../music/harmony-voicing').HarmonySettings;
   readonly melodyGlobal?: MelodyGlobalSettings;
   readonly behaviorSettings?: Partial<import('./project-settings').ProjectBehaviorSettings>;

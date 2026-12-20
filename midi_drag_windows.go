@@ -59,7 +59,8 @@ type midiDragResult struct {
 	err     error
 }
 
-func dragMidiFile(name string, midi []byte) (bool, error) {
+func dragMidiFile(name string, midi []byte) (ok bool, err error) {
+	defer recoverOperation("MIDI drag", &ok, &err)
 	if !bytes.HasPrefix(midi, []byte("MThd")) || len(midi) < 14 {
 		return false, errors.New("invalid exported MIDI file")
 	}
@@ -199,7 +200,8 @@ type shellDataObject struct {
 	vtable *unknownVTable
 }
 
-func shellDragMidiFile(hwnd windows.HWND, path string) (bool, error) {
+func shellDragMidiFile(hwnd windows.HWND, path string) (ok bool, err error) {
+	defer recoverOperation("Windows MIDI drag", &ok, &err)
 	if !primaryMouseButtonDown() {
 		return false, nil
 	}

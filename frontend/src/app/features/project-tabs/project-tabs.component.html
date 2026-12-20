@@ -1,5 +1,5 @@
 <nav class="project-tabs" aria-label="Open projects">
-  <div class="project-pills">
+  <div #projectPills class="project-pills">
     @for (tab of projects.openProjects(); track tab.id) {
       @if (renamingId() === tab.id) {
         <input #nameInput type="text" class="project-pill project-name-edit" aria-label="Project name" maxlength="80"
@@ -17,7 +17,7 @@
     }
   </div>
   <vc-context-menu [items]="newProjectItems()" (action)="newProject($event)">
-    <button type="button" class="branch-project" aria-label="Branch project" vcTooltip="Create a checkpoint copy including undo and redo history · Right-click for a new empty or demo project"
+    <button type="button" class="branch-project has-context-actions" aria-label="Branch project" aria-haspopup="menu" vcTooltip="Create a checkpoint copy including undo and redo history · Right-click for a new empty or demo project"
       [disabled]="disabled()" (click)="projects.checkpointProjectTab()">⎇</button>
   </vc-context-menu>
 </nav>

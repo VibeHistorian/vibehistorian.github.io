@@ -14,7 +14,7 @@ import { mostIntenseSection } from '../music/arrangement-generator';
 import type { InstrumentEngine, InstrumentVoice, InstrumentEngineKind } from './instrument-engine';
 import { createInstrumentEngine } from './create-instrument-engine';
 import { InstrumentSettingsService } from './instrument-settings.service';
-import { beatToSeconds, secondsToBeat, type TempoPoint } from '../music/section-context';
+import { beatToSeconds, secondsToBeat, tempoPointAtBeat, type TempoPoint } from '../music/section-context';
 import { GLIDE_LANES, glidesByChannel, withGlidePreview, type GlideReplacement, type PhraseGlides } from '../music/phrase-glides';
 import { midiGlideEvents } from '../music/midi-glides';
 import { createChannelGlideAudio, disposeChannelGlideAudio, scheduleGlideParam, type ChannelGlideAudio } from './channel-glide-audio';
@@ -22,6 +22,7 @@ import { planVoices, type VoiceNote } from '../music/track-voicing';
 import { scheduleInstrumentNote, scheduleVoice } from './schedule-voice';
 import { instrumentToneForBank } from './instrument-tone';
 import { LiveTrackVoicing } from './live-track-voicing';
+import { FrameInterval } from '../ui/frame-interval';
 
 type PlaybackState = 'stopped' | 'playing' | 'paused';
 interface MidiClock { readonly audioTime: number; readonly offsetMs: number; }
@@ -63,6 +64,7 @@ export class AudioPlaybackService {
   private readonly loopState = signal(true);
   private readonly liveState = signal(true);
   private readonly playbackError = signal('');
+  private readonly playheadIntervalMs = signal(0);
 
   readonly state = this.playbackState.asReadonly();
   readonly beat = this.position.asReadonly();
@@ -72,6 +74,14 @@ export class AudioPlaybackService {
   readonly loopEnabled = this.loopState.asReadonly();
   readonly liveEnabled = this.liveState.asReadonly();
   readonly error = this.playbackError.asReadonly();
+
+  /** Expected movement per display frame at the active tempo. */
+  playheadBeatsPerFrame(): number {
+    if (this.state() !== 'playing') return 0;
+    const { bpm } = tempoPointAtBeat(this.tempoMap, this.beat());
+    const interval = typeof globalThis.requestAnimationFrame === 'function' ? this.playheadIntervalMs() : SCHEDULER_INTERVAL_MS;
+    return bpm * interval / 60_000;
+  }
 
   private context?: AudioContext;
   private master?: GainNode;
@@ -89,6 +99,8 @@ export class AudioPlaybackService {
   private readonly instruments = inject(InstrumentSettingsService);
   private scheduler?: ReturnType<typeof setInterval>;
   private schedulerWorker?: Worker;
+  private playheadFrame?: number;
+  private readonly playheadInterval = new FrameInterval();
   private clockMode: 'idle' | 'worker' | 'timer' = 'idle';
   private originTime = 0;
   private midiStartTime = 0;
@@ -98,6 +110,8 @@ export class AudioPlaybackService {
   private tempoMap: readonly TempoPoint[] = [{ beat: 0, seconds: 0, bpm: 120 }];
   private selectedLoopRange: PlaybackRange | null = null;
   private mixProject?: CompositionProject;
+  private superSoloTrackId: string | null = null;
+  private appliedSuperSoloTrackId: string | null = null;
   private midiDrumPan?: number;
   private scheduledProject?: CompositionProject;
   private recordingBacking: { range: PlaybackRange; tempoBpm: number; excluded: ReadonlySet<string>; offset: number; previousRange: PlaybackRange | null; previousLoop: boolean; stop(): void } | null = null;
@@ -119,7 +133,15 @@ export class AudioPlaybackService {
   private readonly liveVoicing = new Map<string, LiveTrackVoicing>();
   private scheduledNotes: { trackId: string; noteId: string; startTime: number; endTime: number }[] = [];
   private readonly foreground = () => {
-    if (globalThis.document?.visibilityState !== 'hidden') this.tick();
+    if (globalThis.document?.visibilityState === 'hidden') {
+      this.stopPlayheadFrames();
+      return;
+    }
+    this.tick();
+    if (this.state() === 'playing' && typeof globalThis.requestAnimationFrame === 'function') {
+      this.position.set(this.currentSongBeat());
+      this.queuePlayheadFrame();
+    }
   };
   private readonly contextChanged = () => this.tick();
 
@@ -144,7 +166,7 @@ export class AudioPlaybackService {
         if (this.midi.selectedOutput()) this.disposeLiveVoicing();
         if (this.state() === 'playing' && !this.midi.selectedOutput() && !this.synth && this.mixProject) {
           const beat = this.currentSongBeat();
-          this.clearScheduler();
+          this.clearPlaybackClocks();
           this.stopSources();
           void this.startPlayback(this.mixProject, beat, false);
         } else if (this.state() === 'playing' && this.mixProject) {
@@ -235,7 +257,8 @@ export class AudioPlaybackService {
     return this.playAudition(track, notes, project);
   }
 
-  holdAudition(track: CompositionTrack, notes: readonly Pick<PhraseNote, 'midi' | 'velocity'>[], project: CompositionProject): HeldAudition {
+  holdAudition(track: CompositionTrack, notes: readonly Pick<PhraseNote, 'midi' | 'velocity'>[], project: CompositionProject,
+    { polyphonic = false }: { polyphonic?: boolean } = {}): HeldAudition {
     let released = false;
     let cancelled = false;
     let earliestRelease = 0;
@@ -254,6 +277,7 @@ export class AudioPlaybackService {
       else finish(false);
     };
     void this.playAudition(track, notes, project, {
+      polyphonic,
       cancelled: () => cancelled,
       started: (release, startDelay) => {
         stop = release;
@@ -287,6 +311,7 @@ export class AudioPlaybackService {
   private async playAudition(track: CompositionTrack, notes: readonly Pick<PhraseNote, 'midi' | 'velocity'>[], project?: CompositionProject, held?: {
     cancelled(): boolean;
     started(release: (immediate: boolean) => void, startDelay: number): void;
+    polyphonic?: boolean;
   }): Promise<void> {
     if (!notes.length) return;
     try {
@@ -321,6 +346,7 @@ export class AudioPlaybackService {
       const pitches = new Set<number>();
       const tone = instrumentToneForBank(track.instrumentTone, this.engineKind, project?.soundbankName);
       const audible = track.voiceMode && track.voiceMode !== 'poly'
+        && !held?.polyphonic
         ? [notes.reduce((highest, note) => note.midi >= highest.midi ? note : highest)] : notes;
       const voices = audible.filter(note => {
         if (pitches.has(note.midi)) return false;
@@ -499,7 +525,7 @@ export class AudioPlaybackService {
       if (request !== this.startRequest) return;
       if (this.pendingTrackVolumes) this.trackVolumeOverrides = this.pendingTrackVolumes;
       this.pendingTrackVolumes = undefined;
-      this.clearScheduler();
+      this.clearPlaybackClocks();
       this.stopSources();
       this.channelGlides = this.resolveChannelGlides(project);
       this.prepareMix(project, context);
@@ -518,10 +544,11 @@ export class AudioPlaybackService {
       this.playbackState.set('playing');
       this.scheduleAhead(clock => this.resumeSustainedNotes(safeStart, clock));
       this.startScheduler();
+      this.queuePlayheadFrame();
     } catch (error: unknown) {
       if (request !== this.startRequest) return;
       this.pendingTrackVolumes = undefined;
-      this.clearScheduler();
+      this.clearPlaybackClocks();
       this.stopSources();
       this.playbackState.set('stopped');
       this.playbackError.set(error instanceof Error ? error.message : 'Audio playback could not start.');
@@ -532,7 +559,7 @@ export class AudioPlaybackService {
   pause(): void {
     if (this.state() !== 'playing' || !this.context) return;
     this.position.set(this.currentSongBeat());
-    this.clearScheduler();
+    this.clearPlaybackClocks();
     this.stopSources();
     this.playbackState.set('paused');
   }
@@ -541,7 +568,7 @@ export class AudioPlaybackService {
     this.stopPassageAudition?.();
     this.startRequest++;
     this.pendingTrackVolumes = undefined;
-    this.clearScheduler();
+    this.clearPlaybackClocks();
     this.stopSources();
     this.position.set(this.timelineStart());
     this.playbackState.set('stopped');
@@ -621,6 +648,9 @@ export class AudioPlaybackService {
     if ((!this.liveEnabled() && !phrasePreviewChanged) || this.state() !== 'playing' || !this.context) return;
     const previous = this.scheduledProject;
     if (!phrasePreviewChanged && previous && samePhraseInputs(previous, project)
+      && (previous.pitchGlideRanges === project.pitchGlideRanges
+        || previous.pitchGlideRanges.every((range, index) => range === project.pitchGlideRanges[index]
+          || !this.channelGlides.get(index + 1)?.pitch.length))
       && JSON.stringify(previous.drumSlots) === JSON.stringify(project.drumSlots)
       && previous.tracks.every((track, index) => track.mix.program === project.tracks[index].mix.program)) {
       this.updateMix(project);
@@ -660,9 +690,17 @@ export class AudioPlaybackService {
       const tracks = this.mixProject.tracks;
       const anySolo = tracks.some(track => track.mix.solo);
       this.midi.updateChannelMix(tracks.map(track => ({
-        track, volumePercent: this.trackVolume(track) * volume / 100, audible: mixEnabled(track.mix, anySolo),
+        track, volumePercent: this.trackVolume(track) * volume / 100,
+        audible: this.superSoloTrackId !== null ? track.id === this.superSoloTrackId : mixEnabled(track.mix, anySolo),
       })));
     }
+  }
+
+  /** Temporarily override the saved mix for live playback only. */
+  setSuperSoloTrack(trackId: string | null): void {
+    if (this.superSoloTrackId === trackId) return;
+    this.superSoloTrackId = trackId;
+    if (this.mixProject) this.updateMix(this.mixProject);
   }
 
   updateTrackVolume(trackId: string, volume: number): void {
@@ -711,6 +749,7 @@ export class AudioPlaybackService {
   updateMix(project: CompositionProject): void {
     const previous = this.mixProject;
     const previousDrumPan = this.midiDrumPan;
+    const previousSuperSoloTrackId = this.appliedSuperSoloTrackId;
     this.mixProject = project;
     this.midiDrumPan = drumChannelPan(project.tracks);
     if (!this.context || this.state() === 'stopped') return;
@@ -724,7 +763,7 @@ export class AudioPlaybackService {
     for (const track of project.tracks) {
       const settings = track.mix;
       this.programs.set(track.id, settings.program);
-      const audible = mixEnabled(settings, anySolo);
+      const audible = this.superSoloTrackId !== null ? track.id === this.superSoloTrackId : mixEnabled(settings, anySolo);
       if (audible) this.audibleMidiTracks.set(track.id, track);
       if (previousTracks) {
         const before = previousTracks.get(track.id);
@@ -732,7 +771,8 @@ export class AudioPlaybackService {
         const beforePan = before?.role === 'drums' ? previousDrumPan : before?.mix.panPercent;
         if (!before || before.midiChannel !== track.midiChannel || before.mix.program !== settings.program
           || before.mix.volumePercent !== settings.volumePercent || beforePan !== pan
-          || mixEnabled(before.mix, previousSolo) !== audible || before.voiceMode !== track.voiceMode || before.glideMs !== track.glideMs) {
+          || (previousSuperSoloTrackId !== null ? before.id === previousSuperSoloTrackId : mixEnabled(before.mix, previousSolo)) !== audible
+          || before.voiceMode !== track.voiceMode || before.glideMs !== track.glideMs) {
           midiChanges.push({ track: this.midiTrack(track), audible });
         }
       }
@@ -743,6 +783,7 @@ export class AudioPlaybackService {
       bus.gain.gain.setTargetAtTime(audible ? this.trackVolume(track) / 100 : 0, now, 0.02);
       bus.pan.pan.setTargetAtTime(settings.panPercent / 100, now, 0.02);
     }
+    this.appliedSuperSoloTrackId = this.superSoloTrackId;
     if (midiChanges.length) this.midi.updateChannelMix(midiChanges);
   }
 
@@ -802,6 +843,26 @@ export class AudioPlaybackService {
     worker.postMessage({ type: 'start', intervalMs: SCHEDULER_INTERVAL_MS });
   }
 
+  private queuePlayheadFrame(): void {
+    if (this.playheadFrame !== undefined || globalThis.document?.visibilityState === 'hidden') return;
+    this.playheadFrame = globalThis.requestAnimationFrame?.(this.updatePlayhead);
+  }
+
+  private readonly updatePlayhead = (timestamp: number): void => {
+    this.playheadFrame = undefined;
+    if (this.state() !== 'playing' || globalThis.document?.visibilityState === 'hidden') return;
+    this.playheadIntervalMs.set(this.playheadInterval.sample(timestamp));
+    this.position.set(this.currentSongBeat());
+    this.queuePlayheadFrame();
+  };
+
+  private stopPlayheadFrames(): void {
+    if (this.playheadFrame !== undefined) globalThis.cancelAnimationFrame?.(this.playheadFrame);
+    this.playheadFrame = undefined;
+    this.playheadInterval.reset();
+    this.playheadIntervalMs.set(0);
+  }
+
   private prepareMix(project: CompositionProject, context: AudioContext, crossfade = false): void {
     this.mixProject = project;
     this.midiDrumPan = drumChannelPan(project.tracks);
@@ -823,13 +884,14 @@ export class AudioPlaybackService {
     }
     this.mixBus.connect(this.master);
     const midiOutput = this.midi.selectedOutput();
+    this.appliedSuperSoloTrackId = this.superSoloTrackId;
     this.glideAudio = midiOutput ? new Map() : createChannelGlideAudio(context, this.mixBus, this.channelGlides);
     const anySolo = project.tracks.some((track) => track.mix.solo);
 
     for (const track of project.tracks) {
       const settings = track.mix;
       this.programs.set(track.id, settings.program);
-      const audible = mixEnabled(settings, anySolo);
+      const audible = this.superSoloTrackId !== null ? track.id === this.superSoloTrackId : mixEnabled(settings, anySolo);
       if (audible) this.audibleMidiTracks.set(track.id, track);
       const gain = context.createGain();
       gain.gain.value = audible ? this.trackVolume(track) / 100 : 0;
@@ -890,7 +952,7 @@ export class AudioPlaybackService {
       project.tracks.map((track) => [track.id, track.role, track.mix.program, track.midiChannel, track.voiceMode, track.glideMs,
         track.role === 'drums' ? track.drumSlotPitch : undefined]),
       notes.map((note) => [note.trackId, note.role, note.startBeat, note.durationBeats, note.midi, note.velocity, note.pitchChanges, note.cutBeat]),
-      [...glides],
+      Array.from(glides, ([channel, curves]) => [channel, curves, curves.pitch.length ? project.pitchGlideRanges[channel - 1] : null]),
     ]);
   }
 
@@ -928,14 +990,15 @@ export class AudioPlaybackService {
     const absoluteBeat = this.currentAbsoluteBeat();
     const stopAt = this.loopEnabled() ? Number.POSITIVE_INFINITY : this.duration();
     if (absoluteBeat >= stopAt) {
-      this.clearScheduler();
+      this.clearPlaybackClocks();
       this.stopSources();
       this.position.set(this.duration());
       this.playbackState.set('stopped');
       return;
     }
-    // Keep scheduling in hidden tabs without publishing visual playhead updates.
-    if (globalThis.document?.visibilityState !== 'hidden') this.position.set(this.currentSongBeat());
+    if (typeof globalThis.requestAnimationFrame !== 'function' && globalThis.document?.visibilityState !== 'hidden') {
+      this.position.set(this.currentSongBeat());
+    }
     // Catch up without stopping existing voices.
     const schedulerGap = this.context!.currentTime - this.lastScheduleTime;
     if (schedulerGap > this.scheduleAheadSeconds) {
@@ -1024,8 +1087,10 @@ export class AudioPlaybackService {
           const segments = curves[lane];
           if (!segments.length) continue;
           if (clock) {
+            const pitchRange = this.scheduledProject?.pitchGlideRanges[channel - 1];
             midiGlideEvents(lane, segments, start, end, secondsAt, beatAt, (time, value) =>
-              this.midi.scheduleGlide(channel, lane, value, clock.offsetMs + (time + offset) * 1000));
+              this.midi.scheduleGlide(channel, lane, value, clock.offsetMs + (time + offset) * 1000, pitchRange),
+              pitchRange);
           } else {
             const param = lane === 'pitch' ? audio?.pitch?.offset : audio?.volume?.gain;
             if (param) scheduleGlideParam(param, lane, segments, start, end, tempo, offset);
@@ -1186,7 +1251,8 @@ export class AudioPlaybackService {
     this.originTime = Math.max(now, this.midiStartTime) - this.absoluteSeconds(beat);
   }
 
-  private clearScheduler(): void {
+  private clearPlaybackClocks(): void {
+    this.stopPlayheadFrames();
     if (this.schedulerWorker) {
       this.schedulerWorker.onmessage = null;
       this.schedulerWorker.onerror = null;

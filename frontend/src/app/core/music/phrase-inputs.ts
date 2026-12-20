@@ -11,13 +11,16 @@ export function sameProjectExceptVolume(left: CompositionProject, right: Composi
     && (left.tracks === right.tracks || left.tracks.length === right.tracks.length
       && left.tracks.every((track, index) => {
         const other = right.tracks[index];
-        return track === other || equalExcept(track, other, ['mix']) && equalExcept(track.mix, other.mix, ['volumePercent']);
+        return track === other || equalExcept(track, other, ['mix', 'parameterLocks', 'rerollLocked', 'instrumentLocked'])
+          && equalExcept(track.mix, other.mix, ['volumePercent']);
       }));
 }
 
-/** Projects are immutable. Mix settings do not affect generated note data. */
+/** Projects are immutable. Mix, pitch bend sensitivity and lock metadata do not affect generated note data. */
 export function samePhraseInputs(left: CompositionProject, right: CompositionProject): boolean {
-  return left === right || equalExcept(left, right, ['mix', 'tracks', 'drumSlots', 'masterVolumePercent', 'behaviorSettings'])
+  return left === right || equalExcept(left, right, ['mix', 'tracks', 'drumSlots', 'masterVolumePercent', 'behaviorSettings',
+      'defaultPitchGlideRange', 'pitchGlideRanges'])
     && left.tracks.length === right.tracks.length
-    && left.tracks.every((track, index) => equalExcept(track, right.tracks[index], ['mix', 'drumPan', 'instrumentTone']));
+    && left.tracks.every((track, index) => equalExcept(track, right.tracks[index],
+      ['mix', 'drumPan', 'instrumentTone', 'parameterLocks', 'rerollLocked', 'instrumentLocked']));
 }

@@ -78,12 +78,18 @@
       <button type="button" (click)="projectFile.click()" [disabled]="openingProject()" vcTooltip="Open project or MIDI">Open...</button>
       <input #projectFile type="file" accept=".json,.xml,.mid,.midi" hidden (change)="importProject($event)" />
     </div>
-    @if (multipleTabsWarning() || audioExport.status() || projectMessage() || hosted.message()) {
+    @if (multipleTabsWarning() || projects.portableSaveWarning() || audioExport.status() || projectMessage() || hosted.message()) {
       <div transportNotice class="project-notices">
         @if (multipleTabsWarning()) {
           <div class="project-message" role="alert">
             <span>VibeComposer was opened in multiple browser tabs. Edits may be lost.</span>
             <button type="button" (click)="multipleTabsWarning.set(false)" aria-label="Dismiss multiple-tab warning" vcTooltip="Dismiss">×</button>
+          </div>
+        }
+        @if (projects.portableSaveWarning()) {
+          <div class="project-message" role="alert">
+            <span>{{ projects.portableSaveWarning() }}</span>
+            <button type="button" (click)="projects.portableSaveWarning.set('')" aria-label="Dismiss portable save warning">×</button>
           </div>
         }
         @if (audioExport.status() || projectMessage() || hosted.message()) {

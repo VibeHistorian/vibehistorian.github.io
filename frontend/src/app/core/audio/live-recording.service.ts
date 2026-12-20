@@ -3,5 +3,6 @@ import { Injectable, signal } from '@angular/core';
 export class LiveRecordingService {
   readonly countInFlash = signal(false);
   readonly phraseBeat = signal<number | null>(null);
+  readonly playheadBeatsPerFrame = signal(0);
   stop?: () => void;
 }

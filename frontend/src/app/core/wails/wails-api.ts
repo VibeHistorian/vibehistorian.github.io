@@ -12,7 +12,11 @@ interface WailsApp {
 
 declare global {
   interface Window {
-    runtime?: { BrowserOpenURL(url: string): void };
+    runtime?: {
+      BrowserOpenURL(url: string): void;
+      LogError?(message: string): void;
+      LogPrint?(message: string): void;
+    };
     go?: {
       main?: {
         App?: WailsApp;

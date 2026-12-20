@@ -39,6 +39,8 @@ export class UiPreferencesService {
   }
 
   setRecordingOption(key: 'recordingDiscardOnLoop' | 'recordingOtherTracks' | 'recordingCountIn' | 'recordingTick' | 'keyboardNoteInput' | 'keyboardMatchScale', value: boolean): void { this.commit({ ...this.state(), [key]: value }); }
+  setRecordingBeatColumn(value: boolean): void { this.commit({ ...this.state(), recordingBeatColumn: value }); }
+  setHarmonySnapping(value: 'off' | 'global' | 'section'): void { this.commit({ ...this.state(), harmonySnapping: value }); }
   setRecordingMode(value: string): void { if (value === 'count-in' || value === 'armed') this.commit({ ...this.state(), recordingMode: value }); }
   readonly midiPpq = computed(() => this.state().midiPpq ?? DEFAULT_MIDI_PPQ);
   setMidiPpq(value: number): void {
@@ -82,6 +84,10 @@ export class UiPreferencesService {
   readonly scoreNoteShape = computed(() => this.state().scoreNoteShape);
   setScoreNoteShape(value: string): void {
     if (SCORE_NOTE_SHAPES.some(choice => choice.value === value)) this.commit({ ...this.state(), scoreNoteShape: value as ScoreNoteShape });
+  }
+  readonly arrangementRowSizing = computed(() => this.state().arrangementRowSizing);
+  setArrangementRowSizing(value: string): void {
+    if (['expanded', 'adaptive', 'compressed'].includes(value)) this.commit({ ...this.state(), arrangementRowSizing: value as 'expanded' | 'adaptive' | 'compressed' });
   }
   readonly scoreGhostNotes = computed(() => this.state().scoreGhostNotes);
   readonly shrinkPianoRollToVisibleNotes = computed(() => this.state().shrinkPianoRollToVisibleNotes);
@@ -204,9 +210,9 @@ export class UiPreferencesService {
     })) style.setProperty(name, value);
     const width = preferences.appearance.windowWidthLimit;
     style.setProperty('--workspace-max-width', width === 'none' ? '100vw' : `${width}px`);
-    const { scoreRowBrightness, scoreGridBrightness } = preferences.appearance;
+    const { scoreRowBrightness, scoreGridBrightness, themeTone } = preferences.appearance;
     const { themeColors, uiColors, roleColors } = adjustedPalette(preferences.appearance);
-    for (const [name, color] of Object.entries(themeColorTokens(themeColors, scoreRowBrightness, scoreGridBrightness, uiColors))) {
+    for (const [name, color] of Object.entries(themeColorTokens(themeColors, scoreRowBrightness, scoreGridBrightness, uiColors, themeTone === 'mid'))) {
       style.setProperty(name, color);
     }
     for (const [area, font] of Object.entries(preferences.appearance.fonts)) style.setProperty(`--font-${area}`, font);

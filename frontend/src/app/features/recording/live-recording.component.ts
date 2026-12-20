@@ -8,6 +8,7 @@ import { MidiInputService, type LiveMidiNote } from '../../core/audio/midi-input
 import { LiveRecordingService } from '../../core/audio/live-recording.service';
 import { drumKeyboardMidi, FIRST_DRUM_INPUT_NOTE, keyboardCode, keyboardMidi, recordingPosition, recordingTickAtOrAfter, nextRecordingTick, type RecordedSpan, type RecordingPitch } from '../../core/audio/live-recording';
 import { shortcutLabel } from '../../core/ui/shortcuts';
+import { FrameInterval } from '../../core/ui/frame-interval';
 import { isEditingText } from '../../shared/keyboard-shortcuts';
 import { SelectComponent } from '../../shared/select.component';
 import { CompactToggleComponent } from '../../shared/compact-toggle.component';
@@ -16,7 +17,8 @@ export class LiveRecordingComponent {
   readonly beats = input(4);
   readonly measureBeats = input(4);
   readonly startBeat = input(0);
-  readonly beatColumn = signal(false);
+  readonly beatColumn = computed(() => this.preferences.preferences().recordingBeatColumn);
+  toggleBeatColumn(): void { this.preferences.setRecordingBeatColumn(!this.beatColumn()); }
   readonly countInBeats = computed(() => Math.max(2, this.measureBeats()));
   readonly armed = computed(() => this.notes() && this.preferences.preferences().recordingMode === 'armed');
   readonly waiting = signal(false);
@@ -74,6 +76,7 @@ export class LiveRecordingComponent {
   private readonly session = inject(LiveRecordingService);
   private held = new Map<string, Omit<RecordedSpan, 'end'>>();
   private frame = 0;
+  private readonly frameInterval = new FrameInterval();
   private lastTime = 0;
   private elapsed = 0;
   private tempoBpm = 120;
@@ -92,6 +95,7 @@ export class LiveRecordingComponent {
     this.offset = this.armed() && positionedBeat >= 0 && positionedBeat < this.loopBeats() ? positionedBeat : 0;
     const context = this.notes() ? this.backingContext() : null;
     this.tempoBpm = context?.tempoBpm ?? this.projects.project().tempoBpm;
+    this.frameInterval.reset();
     if (this.notes()) {
       if (context) this.playback.seek(context.project, context.startBeat + this.offset);
       this.session.phraseBeat.set(this.offset);
@@ -144,9 +148,11 @@ export class LiveRecordingComponent {
     }
     return this.elapsed + (this.started ? this.offset : 0);
   }
-  private readonly advance = (): void => {
+  private readonly advance = (frameTime: number): void => {
     if (!this.running()) return;
     if (this.backing && this.started && !this.preparingBacking() && !this.backing.active()) { this.stop(); return; }
+    const isPhrase = this.notes();
+    const intervalMs = isPhrase ? this.frameInterval.sample(frameTime) : 0;
     this.updateCountInFlash();
     const beat = this.time();
     if (beat < 0) { this.countingIn.set(Math.ceil(-beat)); this.frame = requestAnimationFrame(this.advance); return; }
@@ -154,7 +160,10 @@ export class LiveRecordingComponent {
     if (!this.started) { this.frame = requestAnimationFrame(this.advance); return; }
     const position = recordingPosition(beat, this.loopBeats());
     this.beat.set(position); this.publishHeld(beat);
-    if (this.notes()) this.session.phraseBeat.set(position);
+    if (isPhrase) {
+      this.session.playheadBeatsPerFrame.set(this.tempoBpm * intervalMs / 60_000);
+      this.session.phraseBeat.set(position);
+    }
     this.cursor.emit({ beat, held: this.held.size > 0 });
     this.frame = requestAnimationFrame(this.advance);
   };
@@ -261,7 +270,11 @@ export class LiveRecordingComponent {
     this.releaseAll(this.time()); this.running.set(false); this.waiting.set(false); this.countingIn.set(0); cancelAnimationFrame(this.frame); clearInterval(this.tickTimer);
     this.backing?.stop(); this.backing = undefined; this.preparingBacking.set(false);
     if (!this.notes()) this.detachInput();
-    if (this.session.stop === this.stop) { this.session.stop = undefined; this.session.phraseBeat.set(null); }
+    if (this.session.stop === this.stop) {
+      this.session.stop = undefined;
+      this.session.phraseBeat.set(null);
+      this.session.playheadBeatsPerFrame.set(0);
+    }
     this.clearCountInFlash();
     void this.audio?.close(); this.audio = undefined; if (this.started) this.ended.emit(); this.started = false;
   };
